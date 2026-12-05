@@ -1,0 +1,20 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.flashbackgltf.mixin",
+  "plugin": "com.flashbackgltf.mixin.FlashbackGltfMixinPlugin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "EditorSceneAccessor",
+    "EditorSceneHistoryAccessor",
+    "MixinEditorScene",
+    "MixinLevelRenderer",
+    "MixinMainMenuBar",
+    "MixinReplayUI",
+    "MixinShadowRenderer",
+    "MixinTimelineWindow"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

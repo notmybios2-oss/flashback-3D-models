@@ -1,0 +1,21 @@
+# Gradle / build outputs
+.gradle/
+build/
+bin/
+out/
+run/
+# Log4j output written to the test working dir by Minecraft's logging config
+logs/
+
+# IDE
+.idea/
+*.iml
+
+# Agent workspaces and local-only Claude state
+.worktrees/
+.claude/scratch/
+.claude/settings.local.json
+
+# Local-only inputs: third-party test archives (optional; tests skip when absent) and machine settings
+/test_models/
+/local.properties

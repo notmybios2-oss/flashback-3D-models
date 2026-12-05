@@ -1,0 +1,132 @@
+plugins {
+    // Non-remapping Loom for unobfuscated Minecraft (26.1+).
+    id 'net.fabricmc.fabric-loom' version '1.15.5'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+repositories {
+    mavenCentral()
+    exclusiveContent {
+        forRepository {
+            maven {
+                name = 'Modrinth'
+                url = 'https://api.modrinth.com/maven'
+            }
+        }
+        filter {
+            includeGroup 'maven.modrinth'
+        }
+    }
+}
+
+// Third-party mod jars (Flashback, Iris): compile/test only, never bundled.
+// Default: Modrinth Maven. Optional override: -Pprism_mods_dir=<folder> with the jars named in gradle.properties.
+def prismModsDirValue = project.hasProperty('prism_mods_dir') ? project.property('prism_mods_dir').toString().trim() : ''
+def useLocalModJars = !prismModsDirValue.isEmpty()
+def localModJars = useLocalModJars
+    ? [project.flashback_jar, project.iris_jar].collect { new File(file(prismModsDirValue), it) }
+    : []
+// Existence check is deferred until a compile task is actually scheduled, so `clean` / `help` / `tasks`
+// never fail eagerly. (Not a compile doFirst: build-script closures in task actions get a checkout-specific
+// implementation hash and would defeat cross-worktree build-cache hits.)
+def checkLocalModJars = {
+    def missing = localModJars.findAll { !it.isFile() }
+    if (!missing.isEmpty()) {
+        throw new GradleException(
+            "Missing local mod jar(s):\n  " + missing.join("\n  ") +
+            "\nPoint -Pprism_mods_dir=<instance>/.minecraft/mods at a folder containing them, or omit it to use Modrinth Maven.")
+    }
+}
+def modDeps = useLocalModJars
+    ? [files(localModJars)]
+    : ["maven.modrinth:flashback:${project.flashback_modrinth_version}",
+       "maven.modrinth:iris:${project.iris_modrinth_version}"]
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+    modDeps.each { dep ->
+        compileOnly dep
+        testImplementation dep
+    }
+
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 25
+    options.encoding = 'UTF-8'
+    // Strict lint; 'classfile' is noise from annotations on third-party jars, 'processing' from Loom.
+    options.compilerArgs += ['-Xlint:all', '-Xlint:-classfile', '-Xlint:-processing']
+}
+
+gradle.taskGraph.whenReady { graph ->
+    if (useLocalModJars && graph.allTasks.any { it instanceof JavaCompile }) {
+        checkLocalModJars()
+    }
+}
+
+processResources {
+    // Capture at configuration time: Task.project at execution time is deprecated (Gradle 10).
+    def modVersion = project.version.toString()
+    inputs.property 'version', modVersion
+    filesMatching('fabric.mod.json') {
+        expand 'version': modVersion
+    }
+    // LF output for text resources regardless of checkout (core.autocrlf): keeps the test runtime
+    // classpath byte-identical between the main checkout and .worktrees/* (build-cache hits).
+    filesMatching(['**/*.json', '**/*.txt', '**/*.properties', '**/*.lang']) {
+        filter(org.apache.tools.ant.filters.FixCrLfFilter,
+            eol: org.apache.tools.ant.filters.FixCrLfFilter.CrLf.newInstance('lf'))
+    }
+}
+
+tasks.withType(Test).configureEach {
+    maxHeapSize = '1G'
+}
+
+test {
+    useJUnitPlatform()
+    // JOML 1.10.8 probes sun.misc.Unsafe; allow it explicitly so JDK 25 stays quiet.
+    jvmArgs '--sun-misc-unsafe-memory-access=allow'
+    // -PtestSyntheticOnly: run as if test_models/ were absent (contributor clone / CI simulation).
+    if (project.hasProperty('testSyntheticOnly')) {
+        systemProperty 'flashbackgltf.syntheticOnly', 'true'
+    }
+    // @Internal repo root (buildSrc class): absolute path is NOT a cache input -> hits across .worktrees/*.
+    jvmArgumentProviders.add(new com.flashbackgltf.gradle.RepoRootArgumentProvider(rootDir.absolutePath))
+    // Files read via flashbackgltf.repoRoot (ArchitectureGuardTest scans sources, asset tests read zips).
+    // test_models/ is optional (gitignored); absent -> asset tests skip via Assumptions.
+    inputs.files(fileTree('test_models')).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName('testModels').normalizeLineEndings()
+    inputs.files(fileTree('src/main/java')).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName('mainSources').normalizeLineEndings()
+    inputs.files(fileTree('src/main/resources')).withPathSensitivity(PathSensitivity.RELATIVE).withPropertyName('mainResources').normalizeLineEndings()
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+    }
+}
+
+// Loom run tasks launch Minecraft: disabled unless explicitly allowed by a human (-PallowRunClient=true).
+def allowRunClient = providers.gradleProperty('allowRunClient').map { it.toBoolean() }.getOrElse(false)
+tasks.withType(JavaExec).matching { it.name.startsWith('run') }.configureEach {
+    enabled = allowRunClient
+    if (!allowRunClient) {
+        description = 'DISABLED (pass -PallowRunClient=true to enable). ' + (description ?: '')
+    }
+}

@@ -1,0 +1,192 @@
+# Architecture - Flashback-glTF
+
+Blueprint for human and AI contributors. Stack: Minecraft `26.1.2` (unobfuscated), Fabric Loader `0.19.2`,
+Flashback `0.43.3`, Iris `1.10.9`, Java 25. See [CONTRIBUTING.md](../CONTRIBUTING.md) for build instructions.
+
+## 1. High-level overview
+
+Flashback-glTF is a client-only Fabric add-on. It loads glTF models, stores props in sidecar JSON files, evaluates
+poses and keyframes as a pure function of `tick + partialTick`, and submits triangles to Minecraft (and Iris'
+shadow pass). The editor UI is injected into Flashback's ImGui replay editor.
+
+```mermaid
+flowchart LR
+  subgraph core["core (pure Java 25 + Gson + JOML, no Minecraft)"]
+    asset[asset: GltfLoader]
+    runtime[runtime: PoseEvaluator / CpuSkinner / AnimationSampler]
+    timeline[timeline: TrackEvaluator]
+    persist[persistence: SidecarStore / SceneMerger]
+  end
+  subgraph client["client (Minecraft, ImGui, OpenGL, Iris)"]
+    scene[scene: ClientSceneController]
+    tick[tick: FlashbackTickProvider]
+    render[render: GltfPropRenderer / GltfPipelines / IrisBridge]
+    ui[ui: EditorUiController / GizmoOverlay / GltfTimelineUi]
+  end
+  subgraph mixin["mixin (fail-safe hooks)"]
+    mlr[MixinLevelRenderer]
+    msr[MixinShadowRenderer]
+    mui[MixinReplayUI / MixinTimelineWindow / MixinMainMenuBar / MixinEditorScene]
+  end
+  asset --> runtime --> scene
+  timeline --> scene
+  persist --> scene
+  tick --> scene
+  scene --> render
+  scene --> ui
+  mlr --> render
+  msr --> render
+  mui --> ui
+  Flashback[(Flashback 0.43.3)] --- mui
+  Flashback --- tick
+  Iris[(Iris 1.10.9)] --- msr
+```
+
+Dependency direction: `mixin -> client -> core`. `core` never depends on the other two.
+
+## 2. Strict module boundary (`ArchitectureGuardTest`)
+
+`com.flashbackgltf.core.*` may only import `java.*`, Gson, JOML and itself. The test scans main sources and fails on
+`net.minecraft`, `com.mojang`, `net.fabricmc`, `com.moulberry`, `imgui`, `org.lwjgl`, Iris / Sodium and on the `client` /
+`mixin` packages, and on wall-clock / randomness APIs (`System.currentTimeMillis`, `nanoTime`, `Instant.now`,
+`new Random`, `Math.random`, ...). `persistence/FileStampTracker` is the single exemption (file mtime polling).
+
+Why: loading, skinning, keyframe math and persistence run in plain JUnit 5 without a game, so the whole `core` suite
+finishes in well under a second, and determinism (identical export frames) is guaranteed by construction.
+
+## 3. Package map
+
+### `core.asset`
+`GltfLoader` reads `.glb` (`GlbContainer`), `.gltf` (JSON + external `.bin` / images), embedded `data:` URIs, `.zip`
+files containing one model, and `archive.zip!/entry.glb` paths for multi-model archives (`ZipResourceResolver`,
+`DirectoryResourceResolver` behind `AssetResourceResolver`). `GltfDocumentParser` + `AccessorReader` decode meshes,
+materials (`GltfMaterial`, metallic-roughness with spec-gloss fallback), skins, animations and image bytes
+(`GltfImageData`, `ImageSniffer`). The result is an immutable `GltfAsset`.
+
+### `core.runtime`
+`PoseEvaluator` builds a `PosedInstance` per prop from a `GltfAsset`. `AnimationSampler` samples `STEP` / `LINEAR` /
+`CUBICSPLINE` channels, `ClipTime` maps ticks to clip time (`LOOP` / `ONCE` / `HOLD_LAST`, rate, start tick),
+`CpuSkinner` skins `PosedPrimitive` vertices. Steady-state evaluation allocates no heap: buffers are preallocated per
+instance and reused each frame.
+
+### `core.timeline`
+`KeyframeTrack`, `Keyframe`, `TransformKeyframe`, `TrackEvaluator`, `TimelineMath`. `InterpolationMode`:
+`Hold` (`STEP`), `Linear`, `Smooth` (Catmull-Rom vectors; C1 quaternion spline using Squad-style tangents for rotations,
+smoothstep slerp for a lone pair), `Ease In` (`u^2`), `Ease Out`, `Ease In-Out` (smoothstep). Interpolation applies from
+a key to the next one.
+
+### `core.persistence`
+- `SidecarStore`: atomic writes (temp file + `ATOMIC_MOVE`) with 3 retry backoffs (15/50/120 ms) for AV / sync locks.
+- `ReplayGltfState` (`gltf_states/<replay-uuid>.json`): per-replay props, linked scenes, hidden shared ids, and per-replay
+  UI state (`expandedPropIds`, `trackColourOverrides`).
+- `SceneGltfState` (`gltf_scenes/<scene>.json`): Shared Scene props linked into any number of replays.
+- `SceneMerger` resolves replay props + linked scenes into `ResolvedProp`s (drops hidden / invisible shared props).
+- `FileStampTracker` + `FileStamp`: mtime/size polling used for hot-reload (client polls every
+  `HOT_RELOAD_INTERVAL_TICKS = 10`, never while exporting).
+- `GltfJson` is the single Gson configuration (`CURRENT_SCHEMA_VERSION = 1`); `PropDefinition` is the prop POJO.
+
+### `client.render`
+- `GltfPipelines` / `PipelineKind`: 7 custom `Mode.TRIANGLES` pipelines (`solid`, `solid_double_sided`, `cutout`,
+  `cutout_cull`, `translucent`, `translucent_cull`, `emissive`) whose Iris shader mapping is copied from vanilla entity
+  pipelines.
+- `IrisBridge`: main-pass and shadow-pass integration through the Iris API; absent Iris degrades to vanilla lighting.
+- `GltfTextureCache`: decodes images to `DynamicTexture` (lazy on first use, released on unload; generation counter
+  invalidates cached render types). `MaterialClassifier`, `SamplerChoice`, `PropLighting` choose pipeline and light.
+- `VertexEmitter`: submits vertices camera-relative, converting `double -> float` only after subtracting the camera
+  position, so precision holds far from the origin.
+- `GltfPropRenderer`: asks the scene source for `evaluateVisibleProps()` and draws each primitive (main and shadow).
+
+### `client.scene` and `client.tick`
+- `ClientSceneController`: replay open / close, loading assets and sidecars, auto-save, hot-reload,
+  `reloadAssetsOnly()`, per-prop `PosedInstance`s; implements `RenderablePropSource`.
+- `FlashbackTickProvider` + `FlashbackReplayEnvironment` / `LiveFlashbackStateView`: deterministic replay tick +
+  partialTick (editor playhead, live playback, or Flashback's export tick incl. sub-tick positions).
+
+### `client.ui`
+- `EditorUiController`: ImGui-free state machine (selection, edits, auto-key, transactions, camera tools).
+- `EditHistory` (+ `HistorySeq`, `FlashbackUndoTracker`): our undo/redo stack. Flashback's `EditorScene` history is
+  a closed set of serialisable actions and cannot hold ours, so `Ctrl+Z` / `Ctrl+Y` are arbitrated by recency: whichever
+  history (ours or Flashback's) had the most recent entry is undone / redone. `MixinEditorScene` feeds the sequence.
+- `GizmoOverlay` + `GizmoMath`: ImGuizmo gizmos, outlines, placement preview; `ViewportPicker` logic (ray vs oriented
+  bounding box of the posed bounds) lives in `GizmoMath`.
+- `GltfTimelineUi` + `TimelineTrackModel` + `TimelineLayout`: "Option A", native rows inside Flashback's
+  `TimelineWindow`; we never register custom keyframe types with Flashback.
+- `EditorPanels`, `PropMenus`, `GltfEditorUi`, `CameraAlignment`, `CameraPose`, `FlashbackKeybinds`: windows, shared
+  menus, hotkeys, camera maths, rebindable Flashback keybinds.
+
+### `mixin`
+All optional (`require = 0`), `try/catch` wrapped, verified by `MixinBytecodeTargetTest`.
+- `MixinLevelRenderer`: main-pass prop submission.
+- `MixinShadowRenderer`: Iris shadow pass (applied only if Iris is loaded, via `FlashbackGltfMixinPlugin`).
+- `MixinMainMenuBar`: the glTF menu.
+- `MixinReplayUI`, 4 stages in order: (A) `ImGuizmo.beginFrame` after `ImGui.newFrame`; (B) gizmo / outline / preview
+  inside the "Main" window before input handling; (C) head of `handleBasicInputs`: gizmo clicks, placement, picking;
+  (D) after `TimelineWindow.render`: windows, popups, hotkeys.
+- `MixinTimelineWindow`: row height, headers, keyframes, drag / box select, popups, `Add Element > 3D Object`.
+- `MixinEditorScene` (+ `EditorSceneAccessor`, `EditorSceneHistoryAccessor`): undo arbitration with Flashback.
+
+## 4. Sidecar JSON reference (`schemaVersion: 1`)
+
+Located under Flashback's data folder (usually `.minecraft/flashback/`). Hand-editable; hot-reloaded.
+
+`gltf_states/<replay_uuid>.json`
+```json
+{
+  "schemaVersion": 1,
+  "replayUuid": "…",
+  "linkedScenes": ["monde"],
+  "props": [ /* PropDefinition */ ],
+  "hiddenSharedPropIds": ["<prop id>"],
+  "expandedPropIds": ["<prop id>"],
+  "trackColourOverrides": { "<prop id>": 16711680 }
+}
+```
+`gltf_scenes/<scene>.json`
+```json
+{ "schemaVersion": 1, "sceneName": "monde", "props": [ /* PropDefinition */ ] }
+```
+`PropDefinition` fields: `id`, `name`, `assetPath` (`model.glb` or `pack.zip!/dir/model.glb`), `visible`,
+`visibleStartTick`, `visibleEndTick`, `position` (double xyz), `rotation` (quaternion), `scale`, `textureFilter`
+(`NEAREST`/`LINEAR`), `lightingMode` (`WORLD`/`OFFSET`/`OVERRIDE`), `lightOffset`, `blockLightOverride`,
+`skyLightOverride`, `castShadow`, `emissiveStrength`, `clipName`, `playMode`, `clipStartTick`, `clipSpeed`,
+`transformKeyframes`, `visibilityKeyframes`, `nodeRotationTracks` (joint name -> Euler-degree keys), optional UI data
+`trackColour`, `collapsed` (legacy; migrated into `expandedPropIds`). Keyframes carry a tick, a value and an
+`InterpolationMode` name (`STEP`, `LINEAR`, `SMOOTH`, `EASE_IN`, `EASE_OUT`, `EASE_IN_OUT`). Per-replay UI state
+(expansion, colour override) never touches shared scene files. Always go through `GltfJson`; unknown fields are tolerated.
+
+## 5. Roadmap - V2: async background asset streaming
+
+Status: designed, not implemented (v0.1 loads synchronously on the render thread). Main cost today: model parse and
+image decode block the first frame (a 45 MB rigged zip is one visible hitch). Estimated ~450-600 LOC, medium risk.
+
+**Design**
+1. `client/scene/AssetLoadService`: one daemon worker (injected `Executor`; tests use a direct executor so existing
+   synchronous semantics hold). Off-thread work: resolve path, `GltfLoader` parse (pure `core`), `new PoseEvaluator`,
+   and optionally RGBA image pre-decode (pure Java `ImageIO` or `NativeImage.read`) incl. cutout bake.
+2. Render thread only: `DynamicTexture` construction + `upload()`, `TextureManager.register/release`, `RenderType`
+   creation, mutation of `assets` / `slots`, `AssetLifecycleListener` callbacks, `FileStampTracker.track/untrack`.
+3. Handoff: `LoadedAsset` gets state `PENDING / READY / FAILED` and a `long epoch`. `assetFor` submits a
+   `CompletableFuture<LoadResult>` and installs a PENDING placeholder (not rendered, not pickable). `clientTick` drains
+   finished futures and installs only if `epoch == currentEpoch(path)` and the replay UUID is unchanged, then `rebuild()`.
+   Dedupe in-flight loads by path. Texture uploads are drained with a per-frame budget (e.g. 2 images) when not exporting.
+4. Cancellation: global `sceneEpoch++` on `closeReplay`, `reloadAssetsOnly`, `reloadNow`; per-path epoch++ on hot-reload
+   change or asset drop. Stale completions are discarded and any pre-decoded `NativeImage` is `close()`d. Best-effort
+   `future.cancel(false)`; `shutdownNow()` on client stop. Catch `Throwable` on the worker -> `FAILED`.
+5. **Mandatory export barrier** in `ClientSceneController.evaluateVisibleProps()` (called by the main and Iris shadow
+   submit) when `Flashback.isExporting()` is true: (a) if the active replay UUID changed, run open / switch logic
+   synchronously; (b) `join()` every pending model future (no timeout; failure -> `FAILED`, deterministic), drain,
+   rebuild; (c) upload all pending textures before the first submit. Never render an export frame with a PENDING asset;
+   hot-reload stays disabled during export.
+6. UI: `assetOf` must return null / "Loading..." and never load synchronously; show a "Loading model..." badge in the
+   row header and Properties; bone rows appear when READY.
+
+**Pitfalls**
+- Preserve the **no-reload-thrash invariant**: `ClientSceneController` retains assets referenced by hidden or unmerged
+  Shared Scene props across `rebuild()` passes so expanded UI rows never trigger eviction/reload loops during drags. Keep
+  the same retention set when moving loads to `AssetLoadService`, and never trigger synchronous disk loads from UI paths.
+- `GltfAsset` / `PoseEvaluator` must be effectively immutable after construction (futures give happens-before).
+- Native memory: `DynamicTexture` keeps its CPU `NativeImage` (64 MB per 4K RGBA); close on every discard path.
+- Replay switch mid-load, partially copied files on hot-reload, export started while loading (barrier), and
+  `ClientSceneControllerTest` assuming synchronous loads (direct executor preserves it).
+- Suggested staging: (1) off-thread model parse only, textures stay lazy + synchronous (~250 LOC); (2) pre-decoded
+  textures with budgeted upload; (3) UI badges.
