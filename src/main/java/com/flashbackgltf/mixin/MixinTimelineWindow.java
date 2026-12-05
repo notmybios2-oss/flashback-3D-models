@@ -163,6 +163,37 @@ public abstract class MixinTimelineWindow {
     @Unique
     private static int flashbackGltf$cursor;
 
+    /** Flashback's native undo (same calls as {@code handleKeyPresses}), for layout-remapped Ctrl+Z (M7). */
+    @Unique
+    private static void flashbackGltf$nativeUndo() {
+        try {
+            if (editorScene != null) {
+                upgradeToSceneWrite();
+                editorScene.undo(ReplayUI::setInfoOverlayShort);
+                if (editorState != null) {
+                    editorState.markDirty();
+                }
+            }
+        } catch (RuntimeException | LinkageError e) {
+            // native undo unavailable; nothing else to do
+        }
+    }
+
+    @Unique
+    private static void flashbackGltf$nativeRedo() {
+        try {
+            if (editorScene != null) {
+                upgradeToSceneWrite();
+                editorScene.redo(ReplayUI::setInfoOverlayShort);
+                if (editorState != null) {
+                    editorState.markDirty();
+                }
+            }
+        } catch (RuntimeException | LinkageError e) {
+            // native redo unavailable; nothing else to do
+        }
+    }
+
     /** Publishes Flashback's undo / redo cursor (position + entry stamps) to {@link GltfEditorUi}. */
     @Unique
     private static void flashbackGltf$probe(EditorScene scene) {
@@ -191,6 +222,10 @@ public abstract class MixinTimelineWindow {
     private static void flashbackGltf$keys(ReplayServer replayServer, int cursor, int totalTicks, CallbackInfo ci) {
         flashbackGltf$cursor = cursor;
         flashbackGltf$probe(editorScene);
+        // M7: GLFW-level shortcuts (AZERTY Ctrl+Z, T / R / S) with Flashback's native history at hand
+        // lambdas (not anonymous classes): mixin merges their synthetic methods into TimelineWindow
+        GltfEditorUi.setNativeHistory(() -> flashbackGltf$nativeUndo(), () -> flashbackGltf$nativeRedo());
+        GltfEditorUi.drainKeyQueue();
         // Ctrl+Shift+Z: extra redo shortcut (Flashback's REDO keybind needs exact modifiers, so it never matches)
         if (GltfEditorUi.timelineAltRedoNeedsNative() && editorScene != null) {
             try {

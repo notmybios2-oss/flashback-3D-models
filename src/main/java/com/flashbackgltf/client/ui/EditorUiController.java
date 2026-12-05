@@ -13,10 +13,12 @@ import com.flashbackgltf.core.asset.GltfAsset;
 import com.flashbackgltf.core.asset.GltfNode;
 import com.flashbackgltf.core.asset.GltfSkin;
 import com.flashbackgltf.core.math.Bounds3d;
+import com.flashbackgltf.core.math.Bounds3f;
 import com.flashbackgltf.core.persistence.GltfJson;
 import com.flashbackgltf.core.persistence.PropDefinition;
 import com.flashbackgltf.core.persistence.ReplayGltfState;
 import com.flashbackgltf.core.persistence.SidecarStore;
+import com.flashbackgltf.core.runtime.PoseEvaluator;
 import com.flashbackgltf.core.runtime.PosedInstance;
 import com.flashbackgltf.core.timeline.InterpolationMode;
 import com.flashbackgltf.core.timeline.Keyframe;
@@ -55,6 +57,21 @@ import org.joml.Vector3f;
 public final class EditorUiController {
 
     public enum GizmoOp { TRANSLATE, ROTATE, SCALE }
+
+    /**
+     * Where the gizmo sits and what rotate / scale / camera tools pivot around (M7):
+     * {@code BOUNDS_CENTER} = center of the posed model bounds (the yellow selection box; default, so
+     * off-origin Sketchfab / CAD models rotate in place), {@code MODEL_ORIGIN} = the glTF root origin.
+     */
+    public enum PivotMode {
+        BOUNDS_CENTER("Bounds Center"), MODEL_ORIGIN("Model Origin");
+
+        public final String label;
+
+        PivotMode(String label) {
+            this.label = label;
+        }
+    }
 
     public enum SnapMode {
         OFF(0f), SIXTEENTH(GizmoMath.SNAP_SIXTEENTH), BLOCK(GizmoMath.SNAP_BLOCK);
@@ -109,6 +126,9 @@ public final class EditorUiController {
     private record EulerEntry(float[] degrees, Quaternionf source) {
     }
 
+    private record RestBounds(GltfAsset asset, Bounds3f bounds) {
+    }
+
     public static final int MAX_UNDO = EditHistory.MAX;
     /** Upper bound of cached inspector / key-popup Euler entries (LRU, B9). */
     public static final int EULER_CACHE_MAX = 256;
@@ -120,6 +140,11 @@ public final class EditorUiController {
     private String replayUuid;
     private String selectedId;
     private GizmoOp gizmoOp = GizmoOp.TRANSLATE;
+    private PivotMode pivotMode = PivotMode.BOUNDS_CENTER;
+    /** Model-space pivot latched at {@link #beginDrag()} (rock-steady during a drag), else null. */
+    private Vector3f dragPivot;
+    /** Rest-pose model bounds per model path for click-to-place (asset identity checked on use). */
+    private final Map<String, RestBounds> restBounds = new LinkedHashMap<>();
     private boolean worldMode;
     private SnapMode snap = SnapMode.OFF;
     private boolean autoKey = true;
@@ -185,8 +210,10 @@ public final class EditorUiController {
         dragSnapshot = null;
         dragBefore = null;
         dragId = null;
+        dragPivot = null;
         dragCancelled = false;
         pending = null;
+        restBounds.clear();
         history.clear();
         eulerCache.clear();
     }
@@ -197,6 +224,8 @@ public final class EditorUiController {
     public void setGizmoOp(GizmoOp op) { gizmoOp = Objects.requireNonNull(op); }
     public boolean worldMode() { return worldMode; }
     public void setWorldMode(boolean world) { worldMode = world; }
+    public PivotMode pivotMode() { return pivotMode; }
+    public void setPivotMode(PivotMode mode) { pivotMode = Objects.requireNonNull(mode); }
     public SnapMode snap() { return snap; }
     public void setSnap(SnapMode mode) { snap = Objects.requireNonNull(mode); }
 
@@ -571,6 +600,7 @@ public final class EditorUiController {
 
     /** Arms click-to-place with an optional display name (null / blank = derived from the model). */
     public void armPlacement(String modelPath, String sceneName, String name) {
+        scene(); // sync active replay UUID first so the next scene() check does not reset placement
         placement = new Placement(Objects.requireNonNull(modelPath, "modelPath"), sceneName, name);
     }
 
@@ -612,7 +642,8 @@ public final class EditorUiController {
             return null;
         }
         placement = null;
-        return addPropAs("Place Prop", p.modelPath(), p.sceneName(), hit, p.name());
+        // M7: the bottom-center of the model bounds lands on the clicked point (off-origin models)
+        return addPropAs("Place Prop", p.modelPath(), p.sceneName(), placementPosition(p.modelPath(), hit), p.name());
     }
 
     /** Copies a prop (new id, " copy" suffix, +1 X) into the same scope; selects and returns it. */
@@ -737,6 +768,7 @@ public final class EditorUiController {
         dragBefore = capture(selectedId);
         dragSeq = HistorySeq.next();
         dragId = selectedId;
+        dragPivot = livePivot(selectedId);
         dragCancelled = false;
         if (!gizmoDeferred) {
             gizmoDeferred = true;
@@ -793,6 +825,7 @@ public final class EditorUiController {
         dragSnapshot = null;
         dragBefore = null;
         dragId = null;
+        dragPivot = null;
         dragCancelled = false;
         endGizmoDeferral(); // single flush at drag release
     }
@@ -819,6 +852,86 @@ public final class EditorUiController {
             endDrag();
         }
         dragCancelled = false;
+        dragPivot = null;
+    }
+
+    // ------------------------------------------------------------------ pivot (M7)
+
+    /**
+     * Model-space pivot of a prop for the gizmo and the pivot-aware tools: the pivot latched at
+     * {@link #beginDrag()} while that prop is being dragged, else {@link #livePivot(String)}.
+     */
+    public Vector3f localPivot(String id) {
+        if (dragPivot != null && Objects.equals(id, dragId)) {
+            return new Vector3f(dragPivot);
+        }
+        return livePivot(id);
+    }
+
+    /**
+     * Pivot from the last evaluation: center of {@code PosedInstance.modelBounds()} (model root space,
+     * independent of the prop transform) with {@link PivotMode#BOUNDS_CENTER}, else (0, 0, 0). Props
+     * that were never evaluated (or have no geometry) fall back to the origin.
+     */
+    public Vector3f livePivot(String id) {
+        if (pivotMode == PivotMode.MODEL_ORIGIN || id == null) {
+            return new Vector3f();
+        }
+        ClientSceneController c = scene();
+        PosedInstance posed = c == null ? null : c.getPosedProp(id);
+        Bounds3f b = posed == null || Double.isNaN(posed.tick()) ? null : posed.modelBounds();
+        return GizmoMath.localPivot(b, true, new Vector3f());
+    }
+
+    /** World-space gizmo pivot of a prop at {@code tick} (double precision). */
+    public Vector3d worldPivot(String id, double tick) {
+        Vector3d p = new Vector3d();
+        Quaternionf r = new Quaternionf();
+        Vector3f s = new Vector3f();
+        currentTransform(id, tick, p, r, s);
+        return GizmoMath.worldPivot(p, r, s, localPivot(id), new Vector3d());
+    }
+
+    /**
+     * Rest-pose model bounds of a model path (evaluated once at tick 0 with a default prop and cached
+     * per loaded asset), or {@link Bounds3f#EMPTY} when the model cannot be loaded.
+     */
+    public Bounds3f restModelBounds(String modelPath) {
+        ClientSceneController c = scene();
+        if (c == null || modelPath == null) {
+            return Bounds3f.EMPTY;
+        }
+        GltfAsset asset = c.getLoadedAsset(modelPath);
+        if (asset == null) {
+            asset = c.loadAssetForInspection(modelPath);
+        }
+        if (asset == null) {
+            return Bounds3f.EMPTY;
+        }
+        RestBounds cached = restBounds.get(modelPath);
+        if (cached != null && cached.asset() == asset) {
+            return cached.bounds();
+        }
+        PoseEvaluator ev = new PoseEvaluator(asset);
+        PosedInstance inst = ev.newInstance();
+        PropDefinition def = new PropDefinition();
+        def.assetPath = modelPath;
+        ev.evaluate(def, 0.0, inst);
+        Bounds3f b = inst.modelBounds();
+        restBounds.put(modelPath, new RestBounds(asset, b));
+        return b;
+    }
+
+    /** Rest bounds of the armed click-to-place model (placement preview box), or null. */
+    public Bounds3f placementBounds() {
+        Placement p = placement();
+        return p == null ? null : restModelBounds(p.modelPath());
+    }
+
+    /** Prop position for click-to-place: bottom-center of the rest bounds on {@code hit} (identity, scale 1). */
+    public Vector3d placementPosition(String modelPath, Vector3d hit) {
+        return GizmoMath.bottomCenterPlacement(hit, new Quaternionf(), new Vector3f(1f, 1f, 1f),
+                restModelBounds(modelPath), new Vector3d());
     }
 
     // ------------------------------------------------------------------ Euler cache
@@ -1268,7 +1381,17 @@ public final class EditorUiController {
         Quaternionf apply(Vector3d newPos);
     }
 
+    /**
+     * Pivot-aware alignment (M7): {@code pos} maps the current world pivot to the desired one and
+     * {@code rot} gets that new pivot; the stored position is then
+     * {@code newPivot - newR * (S * localPivot)}, so off-origin models stay centered where the tool
+     * puts them. With {@link PivotMode#MODEL_ORIGIN} (or no bounds) the pivot is the position itself.
+     */
     private boolean alignTransform(String label, String id, int tick, PosFn pos, RotFn rot) {
+        return alignTransform(label, id, tick, pos, rot, true);
+    }
+
+    private boolean alignTransform(String label, String id, int tick, PosFn pos, RotFn rot, boolean aroundPivot) {
         if (prop(id) == null) {
             return false;
         }
@@ -1276,9 +1399,12 @@ public final class EditorUiController {
         Quaternionf r = new Quaternionf();
         Vector3f s = new Vector3f();
         currentTransform(id, tick, p, r, s);
-        Vector3d np = pos.apply(new Vector3d(p));
-        Quaternionf computed = rot.apply(np);
+        Vector3f lp = aroundPivot ? localPivot(id) : new Vector3f();
+        Vector3d wp = GizmoMath.worldPivot(p, r, s, lp, new Vector3d());
+        Vector3d nwp = pos.apply(new Vector3d(wp));
+        Quaternionf computed = rot.apply(nwp);
         Quaternionf nr = computed == null ? r : computed; // null = keep the current rotation
+        Vector3d np = GizmoMath.positionForPivot(nwp, nr, s, lp, new Vector3d());
         removeEuler(id);
         return transact(label, List.of(id), () -> applyTransform(id, np, nr, s, tick));
     }
@@ -1323,8 +1449,9 @@ public final class EditorUiController {
     }
 
     public boolean snapPosition(String id, int tick, float step) {
+        // the stored position (what the inspector shows) snaps to the grid, not the pivot
         return alignTransform("Snap Position", id, tick, p -> new Vector3d(GizmoMath.snap(p.x, step),
-                GizmoMath.snap(p.y, step), GizmoMath.snap(p.z, step)), p -> null);
+                GizmoMath.snap(p.y, step), GizmoMath.snap(p.z, step)), p -> null, false);
     }
 
     public boolean resetRotation(String id, int tick) {
@@ -1337,8 +1464,14 @@ public final class EditorUiController {
         }
         Vector3d p = new Vector3d();
         Quaternionf r = new Quaternionf();
-        currentTransform(id, tick, p, r, new Vector3f());
-        return transact("Reset Scale", List.of(id), () -> applyTransform(id, p, r, new Vector3f(1f, 1f, 1f), tick));
+        Vector3f s = new Vector3f();
+        currentTransform(id, tick, p, r, s);
+        // M7: scale back to 1 around the pivot (the bounds center stays put)
+        Vector3f lp = localPivot(id);
+        Vector3f one = new Vector3f(1f, 1f, 1f);
+        Vector3d np = GizmoMath.positionForPivot(GizmoMath.worldPivot(p, r, s, lp, new Vector3d()), r, one, lp,
+                new Vector3d());
+        return transact("Reset Scale", List.of(id), () -> applyTransform(id, np, r, one, tick));
     }
 
     // ------------------------------------------------------------------ timeline rows

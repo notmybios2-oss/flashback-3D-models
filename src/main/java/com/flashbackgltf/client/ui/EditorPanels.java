@@ -495,6 +495,18 @@ final class EditorPanels {
         if (ImGui.radioButton("World", ctl.worldMode())) {
             ctl.setWorldMode(true);
         }
+        ImGui.sameLine();
+        ImGui.textDisabled("|");
+        ImGui.sameLine();
+        ImGui.text("Pivot:");
+        for (EditorUiController.PivotMode m : EditorUiController.PivotMode.values()) {
+            ImGui.sameLine();
+            if (ImGui.radioButton(m.label + "##pivot", ctl.pivotMode() == m)) {
+                ctl.setPivotMode(m);
+            }
+        }
+        hoverTip("Bounds Center: the gizmo sits in the middle of the yellow box and rotate / scale / camera tools "
+                + "pivot there (off-origin models turn in place). Model Origin: the glTF root origin.");
         ImInt snap = new ImInt(ctl.snap().ordinal());
         ImGui.setNextItemWidth(120);
         if (ImGui.combo("Snap", snap, SNAPS)) {

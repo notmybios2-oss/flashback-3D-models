@@ -133,14 +133,15 @@ class MixinBytecodeTargetTest {
             "MixinTimelineWindow", 12,
             "MixinEditorScene", 2,
             "EditorSceneAccessor", 0,
-            "EditorSceneHistoryAccessor", 0);
+            "EditorSceneHistoryAccessor", 0,
+            "MixinCustomImGuiImplGlfw", 2);
 
     @Test
     void everyMixinTargetMethodDescriptorAndShadowExistsInTheRealJars() throws Exception {
         MixinConfig cfg = config();
         assertEquals("com.flashbackgltf.mixin", cfg.pkg());
         assertEquals(FlashbackGltfMixinPlugin.class.getName(), cfg.plugin());
-        assertEquals(List.of("EditorSceneAccessor", "EditorSceneHistoryAccessor", "MixinEditorScene",
+        assertEquals(List.of("EditorSceneAccessor", "EditorSceneHistoryAccessor", "MixinCustomImGuiImplGlfw", "MixinEditorScene",
                 "MixinLevelRenderer", "MixinMainMenuBar", "MixinReplayUI", "MixinShadowRenderer",
                 "MixinTimelineWindow"), cfg.mixins());
         verifiedInjectors = 0;
@@ -159,7 +160,7 @@ class MixinBytecodeTargetTest {
             }
         }
         assertTrue(problems.isEmpty(), "mixin target problems:\n  " + String.join("\n  ", problems));
-        assertEquals(21, verifiedInjectors, "all @Inject / @ModifyVariable / @Redirect / @ModifyArg handlers verified");
+        assertEquals(23, verifiedInjectors, "all @Inject / @ModifyVariable / @Redirect / @ModifyArg handlers verified");
     }
 
     /** Target method named by an injector's single {@code method} selector, or null (problem recorded). */
@@ -765,6 +766,40 @@ class MixinBytecodeTargetTest {
     private static void assertAnyField(String owner, String name, String desc) throws IOException {
         assertTrue(classModel(owner).fields().stream().anyMatch(f -> f.fieldName().stringValue().equals(name)
                 && f.fieldType().stringValue().equals(desc) && !f.flags().has(AccessFlag.STATIC)), owner + "." + name + ":" + desc);
+    }
+
+    // ------------------------------------------------------------------ M7 GLFW key routing
+
+    private static final String CUSTOM_GLFW = "com/moulberry/flashback/editor/ui/CustomImGuiImplGlfw";
+    private static final String SHOULD_PASS = "(Limgui/moulberry90/ImGuiIO;JIII)Z";
+
+    @Test
+    void customImGuiGlfwHooksPinKeyCallbackAndShouldPassToMinecraft() throws Exception {
+        ClassModel target = classModel(CUSTOM_GLFW);
+        MethodModel should = target.methods().stream()
+                .filter(m -> m.methodName().stringValue().equals("shouldPassToMinecraft")
+                        && m.methodType().stringValue().equals(SHOULD_PASS))
+                .findFirst().orElseThrow(() -> new AssertionError("shouldPassToMinecraft" + SHOULD_PASS + " missing"));
+        assertTrue(should.flags().has(AccessFlag.PRIVATE) && !should.flags().has(AccessFlag.STATIC), "private instance");
+        assertMethod(CUSTOM_GLFW, "keyCallback", "(JIIII)V", false);
+        // keyCallback decides Minecraft-vs-ImGui exactly once through shouldPassToMinecraft
+        String call = "L" + CUSTOM_GLFW + ";shouldPassToMinecraft" + SHOULD_PASS;
+        assertEquals(1, invokes(CUSTOM_GLFW, "keyCallback", "(JIIII)V").stream().filter(call::equals).count());
+        assertTrue(target.fields().stream().anyMatch(f -> f.fieldName().stringValue().equals("IS_APPLE")
+                && f.fieldType().stringValue().equals("Z") && f.flags().has(AccessFlag.STATIC)), "IS_APPLE");
+        assertMethod("com/moulberry/flashback/editor/ui/ImGuiHelper", "getEditingKeybind",
+                "()Lcom/moulberry/flashback/editor/keybinds/Keybind;", true);
+        assertMethod("com/moulberry/flashback/editor/ui/ReplayUI", "isActive", "()Z", true);
+        assertMethod("org/lwjgl/glfw/GLFW", "glfwGetKeyName", "(II)Ljava/lang/String;", true);
+
+        ClassModel mixin = classModel("com/flashbackgltf/mixin/MixinCustomImGuiImplGlfw");
+        Annotation keep = anyInjector(mixin, "flashbackGltf$keepEditorKeys", INJECT);
+        assertEquals("HEAD", str(nested(element(keep, "at").orElseThrow()), "value"));
+        Annotation queue = anyInjector(mixin, "flashbackGltf$queueEditorKeys", INJECT);
+        assertEquals("HEAD", str(nested(element(queue, "at").orElseThrow()), "value"));
+        assertTrue(new com.flashbackgltf.mixin.FlashbackGltfMixinPlugin(() -> false)
+                .shouldApplyMixin(CUSTOM_GLFW.replace('/', '.'), com.flashbackgltf.mixin.FlashbackGltfMixinPlugin.CUSTOM_IMGUI_GLFW_MIXIN),
+                "key routing applies with or without Iris");
     }
 
     @Test

@@ -12,6 +12,7 @@ import imgui.moulberry90.flag.ImGuiKey;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import net.minecraft.client.Minecraft;
 import net.minecraft.world.phys.HitResult;
 
 /**
@@ -36,8 +37,12 @@ public final class GltfEditorUi {
 
     private static volatile boolean failed;
 
-    /** ImGui frame in which an undo / redo key press was already handled (never double-fire). */
-    private static int lastHandledFrame = -1;
+    /** Layout-aware GLFW shortcut queue + per-frame undo / redo dedup (M7). */
+    private static final EditorKeyRouter KEYS = new EditorKeyRouter();
+    /** Flashback's native timeline undo / redo, registered by {@code MixinTimelineWindow}. */
+    private static volatile NativeHistory nativeHistory;
+    /** Popup state cached each frame for key classification inside the GLFW callback. */
+    private static volatile boolean anyPopupOpenCached;
     /** Flashback undo cursor as seen by {@code MixinTimelineWindow} this frame. */
     private static int probeFrame = -1;
     private static boolean fbCanUndo;
@@ -48,6 +53,10 @@ public final class GltfEditorUi {
     private static final Set<String> announcedErrors = new HashSet<>();
 
     private GltfEditorUi() {
+    }
+
+    /** Flashback's {@code EditorScene} undo / redo with its own overlay + dirty marking. */
+    private record NativeHistory(Runnable undo, Runnable redo) {
     }
 
     static char hotkeyLetter(String s) {
@@ -133,6 +142,9 @@ public final class GltfEditorUi {
                     if (ImGui.menuItem("Reload glTF Models")) {
                         CONTROLLER.reloadModels();
                     }
+                    if (ImGui.menuItem("Run Automated Self-Test")) {
+                        ClientSelfTestRunner.runFromMenu(CONTROLLER);
+                    }
                     if (CONTROLLER.scene() != null) {
                         ImGui.separator();
                         String u = CONTROLLER.undoLabel();
@@ -215,6 +227,7 @@ public final class GltfEditorUi {
             return;
         }
         try {
+            anyPopupOpenCached = ImGui.isPopupOpen("", ANY_POPUP);
             handleHotkeys();
             announceLoadErrors();
             PANELS.render(GIZMO);
@@ -225,6 +238,8 @@ public final class GltfEditorUi {
     }
 
     private static void handleHotkeys() {
+        // GLFW-level shortcuts (T / R / S, AZERTY Ctrl+Z, ...) that no timeline hook drained this frame
+        drainKeyQueue();
         ImGuiIO io = ImGui.getIO();
         if (io.getWantTextInput()) {
             return;
@@ -239,31 +254,145 @@ public final class GltfEditorUi {
         if (moving || ImGui.isPopupOpen("", ANY_POPUP)) {
             return;
         }
-        if (!shift && !ctrl && GIZMO.viewportHovered() && CONTROLLER.selectedId() != null) {
-            if (ImGui.isKeyPressed(ImGuiKey.T)) {
-                CONTROLLER.setGizmoOp(EditorUiController.GizmoOp.TRANSLATE);
-            } else if (ImGui.isKeyPressed(ImGuiKey.R)) {
-                CONTROLLER.setGizmoOp(EditorUiController.GizmoOp.ROTATE);
-            } else if (ImGui.isKeyPressed(ImGuiKey.S)) {
-                CONTROLLER.setGizmoOp(EditorUiController.GizmoOp.SCALE);
-            }
-        }
+        // T / R / S now arrive through MixinCustomImGuiImplGlfw + EditorKeyRouter (any window, any layout).
         // Undo / redo fallback when TimelineWindow did not route the key press this frame.
-        if (lastHandledFrame == ImGui.getFrameCount() || CONTROLLER.isDragging() || CONTROLLER.isKeyDragging()) {
+        int frame = ImGui.getFrameCount();
+        if (KEYS.historyHandled(frame) || CONTROLLER.isDragging() || CONTROLLER.isKeyDragging()) {
             return;
         }
         if (FlashbackKeybinds.pressed("UNDO")) {
-            lastHandledFrame = ImGui.getFrameCount();
+            KEYS.markHistoryHandled(frame);
             if (chooseUndo() == Side.GLTF) {
                 runUndo();
             }
         } else if (FlashbackKeybinds.pressed("REDO") || altRedoPressed()) {
-            lastHandledFrame = ImGui.getFrameCount();
+            KEYS.markHistoryHandled(frame);
             if (chooseRedo() == Side.GLTF) {
                 runRedo();
             }
         }
     }
+
+    // ------------------------------------------------------------------ GLFW key routing (M7)
+
+    private static EditorKeyRouter.KeyContext keyContext(ImGuiIO io) {
+        Minecraft mc = Minecraft.getInstance();
+        boolean editorActive = active() && mc != null && mc.screen == null;
+        return new EditorKeyRouter.KeyContext(editorActive, io != null && io.getWantTextInput(), anyPopupOpenCached,
+                ReplayUI.isMovingCamera(), CONTROLLER.selectedId() != null, CONTROLLER.hasSelectedKeys(),
+                CONTROLLER.isKeyClipboardActive(), HOTKEY_LETTER);
+    }
+
+    /**
+     * {@code MixinCustomImGuiImplGlfw} ({@code shouldPassToMinecraft} head): true when the key is an
+     * editor shortcut, so Flashback hands it to ImGui instead of Minecraft / Iris (chat, walk, reload).
+     */
+    public static boolean shouldInterceptGlfwKey(ImGuiIO io, int key, String keyName, boolean shift, boolean ctrl,
+            boolean alt) {
+        if (failed) {
+            return false;
+        }
+        try {
+            return EditorKeyRouter.classify(keyContext(io), key, keyName, shift, ctrl, alt) != null;
+        } catch (RuntimeException | LinkageError e) {
+            fail("shouldInterceptGlfwKey", e);
+            return false;
+        }
+    }
+
+    /** {@code MixinCustomImGuiImplGlfw} ({@code keyCallback} head, GLFW_PRESS): queues an editor shortcut. */
+    public static void onGlfwKeyPress(int key, String keyName, boolean shift, boolean ctrl, boolean alt) {
+        if (failed) {
+            return;
+        }
+        try {
+            KEYS.onPress(keyContext(ImGui.getIO()), key, keyName, shift, ctrl, alt);
+        } catch (RuntimeException | LinkageError e) {
+            fail("onGlfwKeyPress", e);
+        }
+    }
+
+    /** {@code MixinTimelineWindow}: Flashback's native undo / redo for layout-remapped Ctrl+Z / Ctrl+Y. */
+    public static void setNativeHistory(Runnable undo, Runnable redo) {
+        NativeHistory n = nativeHistory;
+        if (n == null || n.undo() != undo || n.redo() != redo) {
+            nativeHistory = undo == null || redo == null ? null : new NativeHistory(undo, redo);
+        }
+    }
+
+    /** Drains queued GLFW shortcuts (timeline {@code handleKeyPresses} head, else {@link #renderOverlay()}). */
+    public static void drainKeyQueue() {
+        if (!active()) {
+            KEYS.clear();
+            return;
+        }
+        try {
+            KEYS.drain(ImGui.getFrameCount(), KEY_HANDLER);
+        } catch (RuntimeException | LinkageError e) {
+            fail("drainKeyQueue", e);
+        }
+    }
+
+    private static final EditorKeyRouter.Handler KEY_HANDLER = new EditorKeyRouter.Handler() {
+        @Override
+        public void undo() {
+            if (CONTROLLER.isDragging() || CONTROLLER.isKeyDragging()) {
+                return;
+            }
+            Side side = chooseUndo();
+            NativeHistory n = nativeHistory;
+            if (side == Side.GLTF) {
+                runUndo();
+            } else if (side == Side.FLASHBACK && n != null) {
+                n.undo().run();
+            }
+        }
+
+        @Override
+        public void redo() {
+            if (CONTROLLER.isDragging() || CONTROLLER.isKeyDragging()) {
+                return;
+            }
+            Side side = chooseRedo();
+            NativeHistory n = nativeHistory;
+            if (side == Side.GLTF) {
+                runRedo();
+            } else if (side == Side.FLASHBACK && n != null) {
+                n.redo().run();
+            }
+        }
+
+        @Override
+        public void copy() {
+            int n = CONTROLLER.copySelectedKeys();
+            if (n > 0) {
+                ReplayUI.setInfoOverlayShort("Copied " + n + " glTF keyframe(s)");
+            }
+        }
+
+        @Override
+        public void paste() {
+            int tick = Math.max(0, LiveEditorContext.cursorTick());
+            int n = CONTROLLER.pasteKeys(tick, Math.max(tick, LAYOUT.totalTicks), null);
+            if (n > 0) {
+                ReplayUI.setInfoOverlayShort("Pasted " + n + " glTF keyframe(s) at tick " + tick);
+            }
+        }
+
+        @Override
+        public void gizmo(EditorUiController.GizmoOp op) {
+            if (CONTROLLER.selectedId() == null) {
+                return;
+            }
+            CONTROLLER.setGizmoOp(op);
+            ReplayUI.setInfoOverlayShort(EditorKeyRouter.gizmoOverlay(op));
+        }
+
+        @Override
+        public void toggleInspector() {
+            PANELS.inspectorOpen().set(!PANELS.inspectorOpen().get());
+        }
+    };
 
     /**
      * {@code handleKeyPresses} head: Ctrl+Shift+Z (exact modifiers, not also Flashback's REDO keybind).
@@ -355,7 +484,7 @@ public final class GltfEditorUi {
             return false;
         }
         try {
-            lastHandledFrame = ImGui.getFrameCount();
+            KEYS.markHistoryHandled(ImGui.getFrameCount());
             if (CONTROLLER.isDragging() || CONTROLLER.isKeyDragging()) {
                 return true; // finish the drag first; never undo under the mouse
             }
@@ -376,7 +505,7 @@ public final class GltfEditorUi {
             return false;
         }
         try {
-            lastHandledFrame = ImGui.getFrameCount();
+            KEYS.markHistoryHandled(ImGui.getFrameCount());
             if (CONTROLLER.isDragging() || CONTROLLER.isKeyDragging()) {
                 return true;
             }

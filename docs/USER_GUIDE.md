@@ -209,10 +209,13 @@ All of them respect **Auto-Key** and are one undo step.
 
 | Key / setting | Effect |
 |---------------|--------|
-| `T` / `R` / `S` (mouse over the viewport) | Translate, Rotate or Scale gizmo |
+| `T` / `R` / `S` (object selected, camera not grabbed) | Translate, Rotate or Scale gizmo (layout-aware across QWERTY & AZERTY; disabled while flying the camera) |
+| **Pivot: Bounds Center / Model Origin** | **Bounds Center** (default) centers the gizmo inside the yellow bounding box so off-origin CAD / Sketchfab models rotate and scale in place; **Model Origin** uses raw `(0, 0, 0)` for custom door/hinge pivots. |
 | Local / World | Axis orientation. Scale always uses local axes. |
 | Snap: Off / 1/16 block / 1 block | Translation step. When snapping is on, rotation snaps to **15 degrees** and scale to 1/16. |
 | `Esc` during a drag | Cancel: the object returns to where it was before the drag. |
+
+> **Automated Self-Test**: Use **glTF > Run Automated Self-Test** on the top menu bar at any time to run an isolated in-game verification suite (writing `gltf_selftest_report.json` inside Flashback's data folder without touching your open replay).
 
 Floating windows, menus and popups cover the gizmo, so clicking a window above the object never
 moves it. A drag that has already started continues even if the mouse leaves the viewport.

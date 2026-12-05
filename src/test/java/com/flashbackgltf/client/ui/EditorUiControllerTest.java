@@ -132,7 +132,11 @@ class EditorUiControllerTest {
         assertNotNull(id);
         assertNull(ui.placement(), "placement is one-shot");
         assertEquals(id, ui.selectedId());
-        assertEquals(new Vector3d(10.5, 70, -3.25), prop(id).position);
+        // M7: the bottom-center of the model's rest bounds lands on the hit point
+        com.flashbackgltf.core.math.Bounds3f b = ui.restModelBounds(CAM);
+        assertFalse(b.isEmpty());
+        Vector3d expected = new Vector3d(10.5 - (b.minX() + b.maxX()) * 0.5f, 70 - b.minY(), -3.25 - (b.minZ() + b.maxZ()) * 0.5f);
+        assertTrue(expected.distance(prop(id).position) < 1e-5, () -> expected + " vs " + prop(id).position);
         ui.armPlacement(CAM, "monde");
         ui.cancelPlacement();
         assertNull(ui.placement());

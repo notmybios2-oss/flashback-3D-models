@@ -83,10 +83,23 @@ final class PropMenus {
         if (ImGui.menuItem(ctl.worldMode() ? "Space: World" : "Space: Local", "", false, true)) {
             ctl.setWorldMode(!ctl.worldMode());
         }
+        if (ImGui.menuItem("Pivot: " + ctl.pivotMode().label, "", false, true)) {
+            ctl.setPivotMode(ctl.pivotMode() == EditorUiController.PivotMode.BOUNDS_CENTER
+                    ? EditorUiController.PivotMode.MODEL_ORIGIN : EditorUiController.PivotMode.BOUNDS_CENTER);
+        }
         if (ImGui.menuItem("Auto-Key", "", ctl.autoKey(), true)) {
             ctl.setAutoKey(!ctl.autoKey());
         }
         tooltip("Auto-Key: when this object has Transform keyframes, moving it writes a key at the playhead.");
+    }
+
+    /** "Gizmo Pivot: Bounds Center / Model Origin" radio items (M7). */
+    void renderPivotItems() {
+        for (EditorUiController.PivotMode m : EditorUiController.PivotMode.values()) {
+            if (ImGui.menuItem("Gizmo Pivot: " + m.label, "", ctl.pivotMode() == m, true)) {
+                ctl.setPivotMode(m);
+            }
+        }
     }
 
     private void gizmoItem(String label, String key, EditorUiController.GizmoOp op) {
@@ -171,6 +184,8 @@ final class PropMenus {
             if (ImGui.menuItem("Reset Scale")) {
                 ctl.resetScale(id, tick);
             }
+            ImGui.separator();
+            renderPivotItems();
         } finally {
             ImGui.endMenu();
         }

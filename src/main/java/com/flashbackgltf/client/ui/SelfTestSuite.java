@@ -1,0 +1,309 @@
+package com.flashbackgltf.client.ui;
+
+import com.flashbackgltf.client.ui.EditHistory.PropChange;
+import com.flashbackgltf.client.ui.EditHistory.PropState;
+import com.flashbackgltf.client.ui.EditHistory.Transaction;
+import com.flashbackgltf.client.ui.EditorKeyRouter.EditorShortcut;
+import com.flashbackgltf.client.ui.EditorKeyRouter.KeyContext;
+import com.flashbackgltf.client.ui.FlashbackUndoTracker.Side;
+import com.flashbackgltf.core.asset.AssetResourceResolver;
+import com.flashbackgltf.core.asset.GltfAsset;
+import com.flashbackgltf.core.asset.GltfLoadException;
+import com.flashbackgltf.core.asset.GltfLoader;
+import com.flashbackgltf.core.math.Bounds3d;
+import com.flashbackgltf.core.math.Bounds3f;
+import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.ReplayGltfState;
+import com.flashbackgltf.core.persistence.SidecarStore;
+import com.flashbackgltf.core.runtime.PoseEvaluator;
+import com.flashbackgltf.core.runtime.PosedInstance;
+import com.flashbackgltf.core.runtime.PosedPrimitive;
+import com.flashbackgltf.core.timeline.InterpolationMode;
+import com.flashbackgltf.core.timeline.Keyframe;
+import com.flashbackgltf.core.timeline.KeyframeTrack;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import org.joml.Quaternionf;
+import org.joml.Vector3d;
+import org.joml.Vector3f;
+
+/**
+ * The editor self-test checks (pure Java: no Minecraft / ImGui / GLFW). Run in-game by
+ * {@code ClientSelfTestRunner} ("glTF -&gt; Run Automated Self-Test") against a temporary sandbox and by
+ * the unit tests. Every check is isolated: an exception fails that check only.
+ */
+public final class SelfTestSuite {
+
+    /** Tolerance (blocks) of the pivot / placement checks. */
+    public static final double EPS = 1e-4;
+
+    /** One check result. */
+    public record Check(String id, String name, boolean passed, String detail) {
+    }
+
+    /** All results in run order. */
+    public record Report(List<Check> checks) {
+        public Report {
+            checks = List.copyOf(checks);
+        }
+
+        public int passed() {
+            return (int) checks.stream().filter(Check::passed).count();
+        }
+
+        public int total() {
+            return checks.size();
+        }
+
+        public boolean allPassed() {
+            return passed() == total();
+        }
+    }
+
+    @FunctionalInterface
+    interface Body {
+        String run() throws Exception;
+    }
+
+    private SelfTestSuite() {
+    }
+
+    /** Runs a check: a returned string is the PASS detail; a thrown exception / AssertionError is a FAIL. */
+    static Check check(String id, String name, Body body) {
+        try {
+            return new Check(id, name, true, body.run());
+        } catch (Exception | AssertionError e) {
+            return new Check(id, name, false, e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+
+    static void require(boolean ok, String message) {
+        if (!ok) {
+            throw new AssertionError(message);
+        }
+    }
+
+    static void near(double expected, double actual, String what) {
+        require(Math.abs(expected - actual) <= EPS, what + ": expected " + expected + " got " + actual);
+    }
+
+    static final AssetResourceResolver NO_EXTERNAL = new AssetResourceResolver() {
+        @Override
+        public String describe() {
+            return "self-test (embedded)";
+        }
+
+        @Override
+        public byte[] read(String relativeUri) throws GltfLoadException {
+            throw new GltfLoadException("self-test assets have no external resources: " + relativeUri);
+        }
+    };
+
+    /** Loads a GLB from memory. */
+    public static GltfAsset load(byte[] glb, String name) throws GltfLoadException {
+        return GltfLoader.loadGlb(glb, name, NO_EXTERNAL);
+    }
+
+    /** Evaluates a prop on a fresh posed instance at {@code tick}. */
+    public static PosedInstance pose(GltfAsset asset, PropDefinition prop, double tick) {
+        PoseEvaluator ev = new PoseEvaluator(asset);
+        PosedInstance inst = ev.newInstance();
+        ev.evaluate(prop, tick, inst);
+        return inst;
+    }
+
+    public static Vector3d center(Bounds3d b) {
+        return new Vector3d((b.minX() + b.maxX()) * 0.5, (b.minY() + b.maxY()) * 0.5, (b.minZ() + b.maxZ()) * 0.5);
+    }
+
+    static PropDefinition prop(Vector3d pos, Quaternionf rot, Vector3f scale) {
+        PropDefinition p = new PropDefinition();
+        p.assetPath = "selftest.glb";
+        p.position = new Vector3d(pos);
+        p.rotation = new Quaternionf(rot);
+        p.scale = new Vector3f(scale);
+        return p;
+    }
+
+    /**
+     * Simulates one gizmo drag: builds the pivot gizmo matrix, applies {@code dragWorld} (a world-space
+     * operation around the gizmo, like ImGuizmo does) and decomposes back into the prop.
+     */
+    static PropDefinition drag(PropDefinition p, Vector3f localPivot, org.joml.Matrix4f dragWorld) {
+        float[] m = GizmoMath.modelMatrixWithPivot(p.position, p.rotation, p.scale, localPivot, 0, 0, 0, new float[16]);
+        org.joml.Matrix4f model = new org.joml.Matrix4f().set(m);
+        // ImGuizmo rotates / scales around the gizmo origin: T(o) * op * T(-o) * model
+        Vector3f o = model.getTranslation(new Vector3f());
+        org.joml.Matrix4f out = new org.joml.Matrix4f().translation(o).mul(dragWorld).translate(-o.x, -o.y, -o.z).mul(model);
+        Vector3d np = new Vector3d();
+        Quaternionf nr = new Quaternionf();
+        Vector3f ns = new Vector3f();
+        GizmoMath.decomposeWithPivot(out.get(new float[16]), 0, 0, 0, localPivot, np, nr, ns, p.scale);
+        return prop(np, nr, ns);
+    }
+
+    /**
+     * Runs every pure check.
+     *
+     * @param sandbox    empty temporary directory for the sidecar round trip (never the live replay)
+     * @param liveCamera the live spectator camera, or null for a synthetic pose
+     */
+    public static Report run(Path sandbox, CameraPose liveCamera) {
+        List<Check> out = new ArrayList<>();
+        GltfAsset[] box = new GltfAsset[1];
+        out.add(check("S01", "Synthetic off-origin GLB loads", () -> {
+            box[0] = load(SelfTestAssets.offOriginBoxGlb(), "selftest_box.glb");
+            Bounds3f b = pose(box[0], prop(new Vector3d(), new Quaternionf(), new Vector3f(1f)), 0).modelBounds();
+            near(2.5, (b.minX() + b.maxX()) * 0.5, "center x");
+            near(4.0, (b.minY() + b.maxY()) * 0.5, "center y");
+            near(5.0, (b.minZ() + b.maxZ()) * 0.5, "center z");
+            return "bounds " + b;
+        }));
+        out.add(check("S02", "Rigged GLB loads + CPU skinning follows a bone override", () -> {
+            GltfAsset rig = load(SelfTestAssets.riggedColumnGlb(), "selftest_rig.glb");
+            require(rig.skins().size() == 1, "expected one skin");
+            PropDefinition p = prop(new Vector3d(), new Quaternionf(), new Vector3f(1f));
+            float restX = sumX(pose(rig, p, 0));
+            p.nodeRotationTracks.put(SelfTestAssets.BONE_TIP, new KeyframeTrack<>(List.of(
+                    new Keyframe<>(0.0, new Vector3f(0f, 0f, 90f), InterpolationMode.LINEAR))));
+            float bentX = sumX(pose(rig, p, 0));
+            require(Math.abs(bentX - restX) > 0.5f, "tip override did not move skinned vertices");
+            return "sum x " + restX + " -> " + bentX;
+        }));
+        Vector3d pos = new Vector3d(100.25, 64, -30.5);
+        Quaternionf rot = new Quaternionf().rotationXYZ(0.3f, 1.1f, -0.4f);
+        Vector3f scale = new Vector3f(1.5f, 0.75f, 2f);
+        out.add(check("S03", "Gizmo sits on the bounds center (off-origin)", () -> {
+            requireLoaded(box[0]);
+            PropDefinition p = prop(pos, rot, scale);
+            PosedInstance posed = pose(box[0], p, 0);
+            Vector3f lp = GizmoMath.localPivot(posed.modelBounds(), true, new Vector3f());
+            float[] m = GizmoMath.modelMatrixWithPivot(p.position, p.rotation, p.scale, lp, 0, 0, 0, new float[16]);
+            Vector3d c = center(posed.worldBounds());
+            near(c.x, m[12], "gizmo x");
+            near(c.y, m[13], "gizmo y");
+            near(c.z, m[14], "gizmo z");
+            return "gizmo at bounds center " + c;
+        }));
+        out.add(check("S04", "Rotate 90 deg around pivot keeps the visual center", () -> {
+            requireLoaded(box[0]);
+            return stationary(box[0], prop(pos, rot, scale),
+                    new org.joml.Matrix4f().rotationY((float) Math.toRadians(90)), "rotate");
+        }));
+        out.add(check("S05", "Scale 2x around pivot keeps the visual center", () -> {
+            requireLoaded(box[0]);
+            return stationary(box[0], prop(pos, rot, scale), new org.joml.Matrix4f().scaling(2f), "scale");
+        }));
+        out.add(check("S06", "Zero drag has zero drift; translate moves by delta", () -> {
+            requireLoaded(box[0]);
+            PropDefinition p = prop(pos, rot, scale);
+            Vector3f lp = GizmoMath.localPivot(pose(box[0], p, 0).modelBounds(), true, new Vector3f());
+            PropDefinition same = drag(p, lp, new org.joml.Matrix4f());
+            require(same.position.distance(p.position) <= EPS, "drift " + same.position.distance(p.position));
+            PropDefinition moved = drag(p, lp, new org.joml.Matrix4f().translation(1f, -2f, 0.5f));
+            near(p.position.x + 1, moved.position.x, "dx");
+            near(p.position.y - 2, moved.position.y, "dy");
+            near(p.position.z + 0.5, moved.position.z, "dz");
+            return "drift " + same.position.distance(p.position);
+        }));
+        out.add(check("S07", "Click-to-place puts the bounds bottom-center on the hit", () -> {
+            requireLoaded(box[0]);
+            Bounds3f rest = pose(box[0], prop(new Vector3d(), new Quaternionf(), new Vector3f(1f)), 0).modelBounds();
+            Vector3d hit = new Vector3d(10, 64, -20);
+            Vector3d at = GizmoMath.bottomCenterPlacement(hit, new Quaternionf(), new Vector3f(1f), rest, new Vector3d());
+            Bounds3d wb = pose(box[0], prop(at, new Quaternionf(), new Vector3f(1f)), 0).worldBounds();
+            near(64.0, wb.minY(), "minY");
+            near(10.0, center(wb).x, "center x");
+            near(-20.0, center(wb).z, "center z");
+            return "placed at " + at;
+        }));
+        out.add(check("S08", "EditHistory + Flashback recency arbitration", () -> {
+            EditHistory h = new EditHistory();
+            PropState a = new PropState(new PropDefinition(), null, false, false, null);
+            h.push(new Transaction(10, "Move Prop", List.of(new PropChange("x", PropState.ABSENT, a)), null, "x"));
+            require(h.canUndo() && h.peekUndoSeq() == 10, "push");
+            require(FlashbackUndoTracker.chooseUndo(true, 10, true, 5) == Side.GLTF, "newer glTF edit must win");
+            require(FlashbackUndoTracker.chooseUndo(true, 10, true, 20) == Side.FLASHBACK, "newer Flashback edit must win");
+            require(FlashbackUndoTracker.chooseUndo(false, EditHistory.NONE, false, EditHistory.NONE) == Side.NONE, "none");
+            h.popUndo();
+            require(h.canRedo() && !h.canUndo(), "undo moves to redo");
+            return "undo / redo / recency ok";
+        }));
+        out.add(check("S09", "Place in Front of Camera centers the pivot (off-origin)", () -> {
+            requireLoaded(box[0]);
+            CameraPose cam = liveCamera != null ? liveCamera
+                    : CameraPose.of(new Vector3d(0, 70, 0), new Quaternionf().rotationY((float) Math.toRadians(30)));
+            PropDefinition p = prop(pos, rot, new Vector3f(1f));
+            Vector3f lp = GizmoMath.localPivot(pose(box[0], p, 0).modelBounds(), true, new Vector3f());
+            Vector3d want = CameraAlignment.inFront(cam, CameraAlignment.FRONT_DISTANCE);
+            Quaternionf face = CameraAlignment.faceCamera(cam);
+            Vector3d np = GizmoMath.positionForPivot(want, face, p.scale, lp, new Vector3d());
+            Vector3d c = center(pose(box[0], prop(np, face, p.scale), 0).worldBounds());
+            require(c.distance(want) <= 1e-3, "center " + c + " != " + want);
+            return (liveCamera != null ? "live camera, " : "synthetic camera, ") + "center " + c;
+        }));
+        out.add(check("S10", "Shortcut routing QWERTY + AZERTY (Ctrl+Z, T / R / S)", () -> {
+            KeyContext ctx = new KeyContext(true, false, false, false, true, false, false, 'G');
+            require(EditorKeyRouter.classify(ctx, 90, "z", false, true, false) == EditorShortcut.UNDO, "QWERTY Ctrl+Z");
+            require(EditorKeyRouter.classify(ctx, 87, "z", false, true, false) == EditorShortcut.UNDO, "AZERTY Ctrl+Z");
+            require(EditorKeyRouter.classify(ctx, 87, "z", true, true, false) == EditorShortcut.REDO, "AZERTY Ctrl+Shift+Z");
+            require(EditorKeyRouter.classify(ctx, 84, "t", false, false, false) == EditorShortcut.GIZMO_TRANSLATE, "T");
+            require(EditorKeyRouter.classify(ctx, 82, "r", false, false, false) == EditorShortcut.GIZMO_ROTATE, "R");
+            require(EditorKeyRouter.classify(ctx, 83, "s", false, false, false) == EditorShortcut.GIZMO_SCALE, "S");
+            KeyContext flying = new KeyContext(true, false, false, true, true, false, false, 'G');
+            require(EditorKeyRouter.classify(flying, 83, "s", false, false, false) == null, "S while flying");
+            KeyContext typing = new KeyContext(true, true, false, false, true, false, false, 'G');
+            require(EditorKeyRouter.classify(typing, 84, "t", false, false, false) == null, "T while typing");
+            return "8/8 routes";
+        }));
+        out.add(check("S11", "Sidecar save + reload in an isolated sandbox", () -> {
+            SidecarStore store = new SidecarStore(sandbox);
+            ReplayGltfState s = new ReplayGltfState();
+            s.replayUuid = "00000000-0000-4000-8000-00000000c0de";
+            PropDefinition p = prop(pos, rot, scale);
+            p.id = "selftest";
+            s.props.add(p);
+            store.saveReplay(s);
+            ReplayGltfState back = store.loadReplay(s.replayUuid);
+            require(back.props.size() == 1, "prop count " + back.props.size());
+            require(back.props.get(0).position.distance(pos) < 1e-9, "position round trip");
+            return store.replayPath(s.replayUuid).getFileName().toString();
+        }));
+        return new Report(Collections.unmodifiableList(out));
+    }
+
+    private static void requireLoaded(GltfAsset a) {
+        require(a != null, "synthetic GLB did not load (S01)");
+    }
+
+    private static String stationary(GltfAsset asset, PropDefinition p, org.joml.Matrix4f op, String what) {
+        PosedInstance before = pose(asset, p, 0);
+        Vector3d c0 = center(before.worldBounds());
+        Vector3f lp = GizmoMath.localPivot(before.modelBounds(), true, new Vector3f());
+        PropDefinition after = drag(p, lp, op);
+        Vector3d c1 = worldPivotOf(asset, after);
+        require(c0.distance(c1) <= EPS, what + " moved the pivot by " + c0.distance(c1));
+        return what + " pivot drift " + c0.distance(c1);
+    }
+
+    /** World position of the bounds-center pivot (exact under rotation, unlike the world AABB center). */
+    static Vector3d worldPivotOf(GltfAsset asset, PropDefinition p) {
+        PosedInstance posed = pose(asset, p, 0);
+        Vector3f lp = GizmoMath.localPivot(posed.modelBounds(), true, new Vector3f());
+        return GizmoMath.worldPivot(p.position, p.rotation, p.scale, lp, new Vector3d());
+    }
+
+    /** Sum of the posed X coordinates of every vertex (changes when a bone bends the mesh). */
+    private static float sumX(PosedInstance posed) {
+        float sum = 0;
+        for (PosedPrimitive pp : posed.posedPrimitives()) {
+            float[] v = pp.posedPositions();
+            for (int i = 0; i < v.length; i += 3) {
+                sum += v[i];
+            }
+        }
+        return sum;
+    }
+}

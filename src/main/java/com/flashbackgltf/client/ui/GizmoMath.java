@@ -7,6 +7,7 @@ import org.joml.Matrix4d;
 import org.joml.Matrix4dc;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
+import org.joml.Quaterniond;
 import org.joml.Quaternionf;
 import org.joml.Quaternionfc;
 import org.joml.Vector3d;
@@ -49,13 +50,87 @@ public final class GizmoMath {
     }
 
     /** Column-major camera-relative model matrix T(pos - cam) * R * S. */
-    public static float[] modelMatrix(Vector3d pos, Quaternionfc rot, Vector3fc scale,
+    public static float[] modelMatrix(Vector3dc pos, Quaternionfc rot, Vector3fc scale,
             double camX, double camY, double camZ, float[] dest) {
         new Matrix4f().translationRotateScale(
-                (float) (pos.x - camX), (float) (pos.y - camY), (float) (pos.z - camZ),
+                (float) (pos.x() - camX), (float) (pos.y() - camY), (float) (pos.z() - camZ),
                 rot.x(), rot.y(), rot.z(), rot.w(),
                 scale.x(), scale.y(), scale.z()).get(dest);
         return dest;
+    }
+
+    // ------------------------------------------------------------------ pivot (M7)
+
+    /**
+     * Model-space pivot of a prop: the center of its posed model-root-space bounds (independent of the
+     * prop's position / rotation / scale) when {@code boundsCenter} and the bounds are non-empty, else
+     * the model origin (0, 0, 0).
+     */
+    public static Vector3f localPivot(Bounds3f modelBounds, boolean boundsCenter, Vector3f dest) {
+        if (!boundsCenter || modelBounds == null || modelBounds.isEmpty()) {
+            return dest.zero();
+        }
+        return dest.set((modelBounds.minX() + modelBounds.maxX()) * 0.5f,
+                (modelBounds.minY() + modelBounds.maxY()) * 0.5f,
+                (modelBounds.minZ() + modelBounds.maxZ()) * 0.5f);
+    }
+
+    /** {@code R(rot) * (S(scale) * localPivot)} in double precision. */
+    public static Vector3d pivotOffset(Quaternionfc rot, Vector3fc scale, Vector3fc localPivot, Vector3d dest) {
+        dest.set((double) scale.x() * localPivot.x(), (double) scale.y() * localPivot.y(),
+                (double) scale.z() * localPivot.z());
+        return new Quaterniond(rot.x(), rot.y(), rot.z(), rot.w()).normalize().transform(dest);
+    }
+
+    /** World position of the pivot: {@code pos + R * (S * localPivot)} (double). */
+    public static Vector3d worldPivot(Vector3dc pos, Quaternionfc rot, Vector3fc scale, Vector3fc localPivot, Vector3d dest) {
+        Vector3d off = pivotOffset(rot, scale, localPivot, new Vector3d());
+        return dest.set(pos.x() + off.x, pos.y() + off.y, pos.z() + off.z);
+    }
+
+    /** Inverse of {@link #worldPivot}: the prop position that puts the pivot at {@code worldPivot}. */
+    public static Vector3d positionForPivot(Vector3dc worldPivot, Quaternionfc rot, Vector3fc scale, Vector3fc localPivot,
+            Vector3d dest) {
+        Vector3d off = pivotOffset(rot, scale, localPivot, new Vector3d());
+        return dest.set(worldPivot.x() - off.x, worldPivot.y() - off.y, worldPivot.z() - off.z);
+    }
+
+    /**
+     * Camera-relative gizmo matrix {@code T(worldPivot - cam) * R * S}: the gizmo sits on the pivot
+     * (bounds center) instead of the model origin. {@code localPivot = 0} equals {@link #modelMatrix}.
+     */
+    public static float[] modelMatrixWithPivot(Vector3dc pos, Quaternionfc rot, Vector3fc scale, Vector3fc localPivot,
+            double camX, double camY, double camZ, float[] dest) {
+        Vector3d wp = worldPivot(pos, rot, scale, localPivot, new Vector3d());
+        return modelMatrix(wp, rot, scale, camX, camY, camZ, dest);
+    }
+
+    /**
+     * Inverse of {@link #modelMatrixWithPivot}: decomposes the manipulated matrix into (world pivot,
+     * rotation, scale) with the B6 / B7 rules of {@link #decompose(float[], double, double, double,
+     * Vector3d, Quaternionf, Vector3f, Vector3fc)} and recovers the prop position
+     * {@code newWorldPivot - newR * (newS * localPivot)}. Rotating / scaling therefore keeps the pivot
+     * stationary, translating moves the position by the same delta, and a zero drag has zero drift.
+     */
+    public static void decomposeWithPivot(float[] model, double camX, double camY, double camZ, Vector3fc localPivot,
+            Vector3d posOut, Quaternionf rotOut, Vector3f scaleOut, Vector3fc refScale) {
+        Vector3d wp = new Vector3d();
+        decompose(model, camX, camY, camZ, wp, rotOut, scaleOut, refScale);
+        positionForPivot(wp, rotOut, scaleOut, localPivot, posOut);
+    }
+
+    /**
+     * Click-to-place: the prop position that puts the bottom-center of its model bounds
+     * {@code (centerX, minY, centerZ)} exactly on {@code hit}. Empty bounds place the origin on the hit.
+     */
+    public static Vector3d bottomCenterPlacement(Vector3dc hit, Quaternionfc rot, Vector3fc scale, Bounds3f modelBounds,
+            Vector3d dest) {
+        if (modelBounds == null || modelBounds.isEmpty()) {
+            return dest.set(hit);
+        }
+        Vector3f bottom = new Vector3f((modelBounds.minX() + modelBounds.maxX()) * 0.5f, modelBounds.minY(),
+                (modelBounds.minZ() + modelBounds.maxZ()) * 0.5f);
+        return positionForPivot(hit, rot, scale, bottom, dest);
     }
 
     /** Smallest |scale| per axis a prop can get from the gizmo / inspector (B6: never vanishes). */

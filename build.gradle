@@ -104,8 +104,8 @@ tasks.withType(Test).configureEach {
 
 test {
     useJUnitPlatform()
-    // JOML 1.10.8 probes sun.misc.Unsafe; allow it explicitly so JDK 25 stays quiet.
-    jvmArgs '--sun-misc-unsafe-memory-access=allow'
+    // JOML 1.10.8 probes sun.misc.Unsafe, and headless Dear ImGui loads its bundled JNI binary.
+    jvmArgs '--sun-misc-unsafe-memory-access=allow', '--enable-native-access=ALL-UNNAMED'
     // -PtestSyntheticOnly: run as if test_models/ were absent (contributor clone / CI simulation).
     if (project.hasProperty('testSyntheticOnly')) {
         systemProperty 'flashbackgltf.syntheticOnly', 'true'

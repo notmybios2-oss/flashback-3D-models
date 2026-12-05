@@ -1,0 +1,889 @@
+package com.flashbackgltf.client.e2e;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.flashbackgltf.client.scene.AssetLifecycleListener;
+import com.flashbackgltf.client.scene.ClientSceneController;
+import com.flashbackgltf.client.scene.ReplayEnvironment;
+import com.flashbackgltf.client.ui.CameraAlignment;
+import com.flashbackgltf.client.ui.CameraPose;
+import com.flashbackgltf.client.ui.EditHistory;
+import com.flashbackgltf.client.ui.EditorKeyRouter;
+import com.flashbackgltf.client.ui.EditorKeyRouter.EditorShortcut;
+import com.flashbackgltf.client.ui.EditorKeyRouter.KeyContext;
+import com.flashbackgltf.client.ui.EditorKeyRouter.KeyPress;
+import com.flashbackgltf.client.ui.EditorUiController;
+import com.flashbackgltf.client.ui.EditorUiController.GizmoOp;
+import com.flashbackgltf.client.ui.EditorUiController.PivotMode;
+import com.flashbackgltf.client.ui.FlashbackUndoTracker;
+import com.flashbackgltf.client.ui.FlashbackUndoTracker.Side;
+import com.flashbackgltf.client.ui.GizmoMath;
+import com.flashbackgltf.client.ui.HistorySeq;
+import com.flashbackgltf.client.ui.SelfTestAssets;
+import com.flashbackgltf.client.ui.SelfTestSuite;
+import com.flashbackgltf.client.ui.UiHeadlessAccess;
+import com.flashbackgltf.core.asset.AssetTestSupport;
+import com.flashbackgltf.core.math.Bounds3d;
+import com.flashbackgltf.core.math.Bounds3f;
+import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.ReplayGltfState;
+import com.flashbackgltf.core.persistence.SidecarStore;
+import com.flashbackgltf.core.runtime.PosedInstance;
+import com.flashbackgltf.core.runtime.PosedPrimitive;
+import com.flashbackgltf.core.runtime.TestAssets;
+import com.flashbackgltf.core.timeline.InterpolationMode;
+import com.flashbackgltf.core.timeline.Keyframe;
+import com.flashbackgltf.core.timeline.KeyframeTrack;
+import com.flashbackgltf.core.timeline.TrackEvaluator;
+import com.flashbackgltf.core.timeline.TransformKeyframe;
+import imgui.moulberry90.ImGui;
+import imgui.moulberry90.extension.imguizmo.ImGuizmo;
+import imgui.moulberry90.extension.imguizmo.flag.Mode;
+import imgui.moulberry90.extension.imguizmo.flag.Operation;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.zip.ZipFile;
+import org.joml.Matrix4d;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3d;
+import org.joml.Vector3f;
+import org.joml.Vector4f;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * Automated end-to-end feature PASS matrix (M7). Drives the real {@link ClientSceneController} +
+ * {@link EditorUiController} with synthetic GLBs (and the real {@code sony-camera-psx-lowpoly.zip} when
+ * {@code test_models/} is present), plus real native Dear ImGui / ImGuizmo frames rendered headless on
+ * the CPU ({@link HeadlessImGuiBootstrap}). Every feature writes one line to
+ * {@code build/reports/feature-pass-matrix.txt}.
+ */
+class FeaturePassMatrixTest {
+
+    static final String UUID_A = "7d1e0c2a-1111-4b6e-9d7a-0000000000a7";
+    static final String UUID_B = "7d1e0c2a-2222-4b6e-9d7a-0000000000b7";
+    static final String BOX = "offorigin_box.glb";
+    static final String RIG = "rig.glb";
+    static final String SONY = "sony_camera_psx.glb";
+    static final String SONY_ZIP = "sony-camera-psx-lowpoly.zip";
+    static final double EPS = 1e-4;
+
+    /** id -> {name, status, detail}; written in id order after the class. */
+    private static final Map<String, String[]> RESULTS = new TreeMap<>();
+
+    @FunctionalInterface
+    interface Body {
+        String run() throws Exception;
+    }
+
+    static void feature(String id, String name, Body body) throws Exception {
+        try {
+            String detail = body.run();
+            synchronized (RESULTS) {
+                RESULTS.put(id, new String[] {name, "PASS", detail == null ? "" : detail});
+            }
+        } catch (org.opentest4j.TestAbortedException e) {
+            synchronized (RESULTS) {
+                RESULTS.put(id, new String[] {name, "SKIP", String.valueOf(e.getMessage())});
+            }
+            throw e;
+        } catch (Exception | AssertionError e) {
+            synchronized (RESULTS) {
+                RESULTS.put(id, new String[] {name, "FAIL", e.getClass().getSimpleName() + ": " + e.getMessage()});
+            }
+            throw e;
+        }
+    }
+
+    @AfterAll
+    static void writeReport() throws IOException {
+        Path root = Path.of(System.getProperty("flashbackgltf.repoRoot", "."));
+        Path file = root.resolve("build/reports/feature-pass-matrix.txt");
+        Files.createDirectories(file.getParent());
+        StringBuilder sb = new StringBuilder();
+        long pass = RESULTS.values().stream().filter(r -> r[1].equals("PASS")).count();
+        sb.append("Flashback-glTF feature PASS matrix (FeaturePassMatrixTest)\n");
+        sb.append("real test_models: ").append(AssetTestSupport.hasTestModel(SONY_ZIP) ? "present" : "absent (synthetic only)")
+                .append("\n\n");
+        sb.append(String.format("%-4s %-6s %-58s %s%n", "ID", "RESULT", "FEATURE", "DETAIL"));
+        for (Map.Entry<String, String[]> e : RESULTS.entrySet()) {
+            String[] r = e.getValue();
+            sb.append(String.format("%-4s %-6s %-58s %s%n", e.getKey(), r[1], r[0], r[2].replace('\n', ' ')));
+        }
+        sb.append("\nSUMMARY: ").append(pass).append('/').append(RESULTS.size()).append(" PASS\n");
+        Files.writeString(file, sb.toString(), StandardCharsets.UTF_8);
+    }
+
+    // ------------------------------------------------------------------ fixture
+
+    static final class FakeEnv implements ReplayEnvironment {
+        final Path dir;
+        String uuid;
+        double tick;
+
+        FakeEnv(Path dir) {
+            this.dir = dir;
+        }
+
+        @Override public Path dataDirectory() { return dir; }
+        @Override public String activeReplayUuid() { return uuid; }
+        @Override public boolean exporting() { return false; }
+        @Override public double currentTick() { return uuid == null ? Double.NaN : tick; }
+    }
+
+    @TempDir
+    Path dir;
+    FakeEnv env;
+    ClientSceneController scene;
+    EditorUiController ui;
+    boolean sony;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        Path models = Files.createDirectories(dir.resolve(ClientSceneController.MODELS_DIR));
+        Files.write(models.resolve(BOX), SelfTestAssets.offOriginBoxGlb());
+        Files.write(models.resolve(RIG), TestAssets.riggedGlb());
+        sony = AssetTestSupport.hasTestModel(SONY_ZIP);
+        if (sony) {
+            try (ZipFile zf = new ZipFile(AssetTestSupport.testModel(SONY_ZIP).toFile());
+                    InputStream in = zf.getInputStream(zf.getEntry("source/sony camera psx.glb"))) {
+                Files.copy(in, models.resolve(SONY));
+            }
+        }
+        env = new FakeEnv(dir);
+        scene = new ClientSceneController(env, AssetLifecycleListener.NONE);
+        ui = new EditorUiController(() -> scene);
+        open(UUID_A);
+    }
+
+    void open(String uuid) {
+        env.uuid = uuid;
+        scene.clientTick();
+        assertEquals(uuid, scene.getActiveReplayUuid());
+    }
+
+    /** Off-origin models under test: synthetic box always, the real Sony PSX camera when present. */
+    List<String> offOriginModels() {
+        return sony ? List.of(BOX, SONY) : List.of(BOX);
+    }
+
+    PosedInstance evaluate(String id) {
+        scene.evaluateVisibleProps();
+        PosedInstance p = scene.getPosedProp(id);
+        assertNotNull(p, id);
+        assertFalse(Double.isNaN(p.tick()), "evaluated");
+        return p;
+    }
+
+    static Vector3d center(Bounds3d b) {
+        return SelfTestSuite.center(b);
+    }
+
+    static void near(Vector3d expected, Vector3d actual, double eps, String what) {
+        assertTrue(expected.distance(actual) <= eps, what + ": expected " + expected + " got " + actual
+                + " (|d| = " + expected.distance(actual) + ")");
+    }
+
+    String placeOffOrigin(String model, Vector3d pos) {
+        String id = ui.addProp(model, null, pos);
+        ui.edit(id, p -> {
+            p.rotation = new Quaternionf().rotationXYZ(0.3f, 1.1f, -0.4f);
+            p.scale = new Vector3f(1.5f, 0.75f, 2f);
+        });
+        return id;
+    }
+
+    /**
+     * One gizmo drag through the real controller path (beginDrag / applyTransform / endDrag) with the
+     * matrices {@code GizmoOverlay} builds: {@code op} is applied around the gizmo origin, like ImGuizmo.
+     */
+    void gizmoDrag(String id, Matrix4f op, Vector3d cam) {
+        ui.select(id);
+        Vector3d pos = new Vector3d();
+        Quaternionf rot = new Quaternionf();
+        Vector3f scale = new Vector3f();
+        ui.currentTransform(id, 0, pos, rot, scale);
+        ui.beginDrag();
+        assertTrue(ui.isDragging());
+        Vector3f pivot = ui.localPivot(id);
+        float[] m = GizmoMath.modelMatrixWithPivot(pos, rot, scale, pivot, cam.x, cam.y, cam.z, new float[16]);
+        float[] outArr;
+        if ((op.properties() & org.joml.Matrix4fc.PROPERTY_IDENTITY) != 0) {
+            outArr = m.clone();
+        } else {
+            Matrix4f model = new Matrix4f().set(m);
+            Vector3f o = model.getTranslation(new Vector3f());
+            Matrix4f out = new Matrix4f().translation(o).mul(op).translate(-o.x, -o.y, -o.z).mul(model);
+            outArr = out.get(new float[16]);
+        }
+        if (!Arrays.equals(m, outArr)) {
+            Vector3d np = new Vector3d();
+            Quaternionf nr = new Quaternionf();
+            Vector3f ns = new Vector3f();
+            GizmoMath.decomposeWithPivot(outArr, cam.x, cam.y, cam.z, pivot, np, nr, ns, scale);
+            assertTrue(ui.applyTransform(id, np, nr, ns, 0));
+        }
+        ui.endDrag();
+    }
+
+    // ------------------------------------------------------------------ F01 / F02 pivot + placement
+
+    @Test
+    void f01OffOriginGizmoCenterAlignment() throws Exception {
+        feature("F01", "Off-origin gizmo centered on bounds; rotate/scale in place", () -> {
+            StringBuilder d = new StringBuilder();
+            for (String model : offOriginModels()) {
+                String id = placeOffOrigin(model, new Vector3d(100.25, 64, -30.5));
+                Vector3d cam = new Vector3d(96, 66, -26);
+                PosedInstance posed = evaluate(id);
+                Bounds3f mb = posed.modelBounds();
+                Vector3d c0 = center(posed.worldBounds());
+                // gizmo matrix exactly as GizmoOverlay.renderGizmo builds it
+                Vector3d pos = new Vector3d();
+                Quaternionf rot = new Quaternionf();
+                Vector3f scale = new Vector3f();
+                ui.currentTransform(id, 0, pos, rot, scale);
+                float[] m = GizmoMath.modelMatrixWithPivot(pos, rot, scale, ui.localPivot(id), cam.x, cam.y, cam.z,
+                        new float[16]);
+                near(c0, new Vector3d(cam.x + m[12], cam.y + m[13], cam.z + m[14]), EPS, model + " gizmo vs bounds center");
+                // legacy origin gizmo was |R*S*c| away (3.5+ blocks for the Sony camera)
+                double legacyOffset = pos.distance(c0);
+
+                int depth0 = ui.undoDepth();
+                Vector3d before = new Vector3d(pos);
+                gizmoDrag(id, new Matrix4f(), cam);
+                Vector3d after = new Vector3d();
+                ui.currentTransform(id, 0, after, new Quaternionf(), new Vector3f());
+                near(before, after, EPS, model + " zero-drag drift");
+
+                gizmoDrag(id, new Matrix4f().rotationY((float) Math.toRadians(90)), cam);
+                near(c0, center(evaluate(id).worldBounds()), EPS, model + " center after 90 deg rotate");
+                gizmoDrag(id, new Matrix4f().scaling(2f), cam);
+                near(c0, center(evaluate(id).worldBounds()), EPS, model + " center after 2x scale");
+                gizmoDrag(id, new Matrix4f().translation(1f, 2f, -3f), cam);
+                near(new Vector3d(c0).add(1, 2, -3), center(evaluate(id).worldBounds()), EPS, model + " translate");
+                assertEquals(depth0 + 3, ui.undoDepth(), "one undo step per real drag (zero drag adds none)");
+                d.append(model).append(String.format(" modelCenter=(%.2f,%.2f,%.2f) legacyGizmoOffset=%.2f; ",
+                        (mb.minX() + mb.maxX()) / 2, (mb.minY() + mb.maxY()) / 2, (mb.minZ() + mb.maxZ()) / 2, legacyOffset));
+                ui.delete(id);
+            }
+            return d.toString().trim();
+        });
+    }
+
+    @Test
+    void f02BottomCenterPlacementAndDropToGround() throws Exception {
+        feature("F02", "Click-to-place bottom-center + Drop to Ground", () -> {
+            StringBuilder d = new StringBuilder();
+            for (String model : offOriginModels()) {
+                ui.armPlacement(model, null);
+                String id = ui.completePlacement(new Vector3d(10, 64, -20));
+                assertNotNull(id);
+                Bounds3d wb = evaluate(id).worldBounds();
+                assertEquals(64.0, wb.minY(), EPS, model + " minY");
+                assertEquals(10.0, center(wb).x, EPS, model + " centerX");
+                assertEquals(-20.0, center(wb).z, EPS, model + " centerZ");
+                ui.edit(id, p -> {
+                    p.position.y += 7.5;
+                    p.rotation = new Quaternionf().rotationZ(0.7f);
+                });
+                evaluate(id);
+                assertTrue(ui.dropToGround(id, 0, 60.0));
+                assertEquals(60.0, evaluate(id).worldBounds().minY(), EPS, model + " dropped minY");
+                d.append(model).append(" placed minY=64 center=(10,-20), dropped minY=60; ");
+            }
+            return d.toString().trim();
+        });
+    }
+
+    // ------------------------------------------------------------------ F03 / F04 native ImGui
+
+    static String requireImGui() {
+        String why = HeadlessImGuiBootstrap.ensure();
+        Assumptions.assumeTrue(why == null, "headless ImGui unavailable: " + why);
+        return "native ImGui " + ImGui.getVersion();
+    }
+
+    static float[] project(Matrix4f viewProj, double x, double y, double z) {
+        Vector4f clip = GizmoMath.toClip(viewProj, (float) x, (float) y, (float) z, new Vector4f());
+        float[] s = new float[2];
+        GizmoMath.clipToScreen(clip, new GizmoMath.Rect(0, 0, HeadlessImGuiBootstrap.WIDTH, HeadlessImGuiBootstrap.HEIGHT), s);
+        return s;
+    }
+
+    @Test
+    void f03RealNativeImGuizmoManipulate() throws Exception {
+        feature("F03", "Real native ImGuizmo.manipulate on the pivot (T/R/S, LOCAL/WORLD)", () -> {
+            String version = requireImGui();
+            String id = placeOffOrigin(BOX, new Vector3d(20, 70, 5));
+            PosedInstance posed = evaluate(id);
+            Vector3d c = center(posed.worldBounds());
+            Vector3d cam = new Vector3d(c.x, c.y, c.z + 8); // looking down -Z at the prop
+            Matrix4f view = GizmoMath.viewMatrix(new Quaternionf(), new Matrix4f());
+            Matrix4f proj = new Matrix4f().setPerspective((float) Math.toRadians(70), 16f / 9f, 0.05f, 1000f);
+            Matrix4f viewProj = new Matrix4f(proj).mul(view);
+            float[] viewArr = view.get(new float[16]);
+            float[] projArr = proj.get(new float[16]);
+            Vector3d pos = new Vector3d();
+            Quaternionf rot = new Quaternionf();
+            Vector3f scale = new Vector3f();
+            ui.currentTransform(id, 0, pos, rot, scale);
+            float[] model = GizmoMath.modelMatrixWithPivot(pos, rot, scale, ui.localPivot(id), cam.x, cam.y, cam.z,
+                    new float[16]);
+            float[] gizmoPx = project(viewProj, model[12], model[13], model[14]);
+            float[] boundsPx = project(viewProj, c.x - cam.x, c.y - cam.y, c.z - cam.z);
+            assertTrue(Math.hypot(gizmoPx[0] - boundsPx[0], gizmoPx[1] - boundsPx[1]) < 0.5, "gizmo projects onto bounds center");
+
+            int[] ops = {Operation.TRANSLATE, Operation.ROTATE, Operation.SCALE};
+            int[] modes = {Mode.LOCAL, Mode.WORLD};
+            int frames = 0;
+            for (int op : ops) {
+                for (int mode : modes) {
+                    float[] m = model.clone();
+                    HeadlessImGuiBootstrap.mouse(5, 5); // far away from the gizmo
+                    for (int f = 0; f < 2; f++) {
+                        HeadlessImGuiBootstrap.FrameStats st = HeadlessImGuiBootstrap.frame(() -> gizmoWindow(viewArr, projArr, op, mode, m));
+                        assertTrue(st.valid() && st.vertices() > 0, "gizmo drew vertices");
+                        frames++;
+                    }
+                    assertTrue(Arrays.equals(model, m), "no input -> matrix untouched (op " + op + ", mode " + mode + ")");
+                }
+            }
+            // hover test: the native gizmo's translate / uniform-scale center handle is at the bounds center
+            boolean[] over = new boolean[2];
+            int i = 0;
+            for (int op : new int[] {Operation.TRANSLATE, Operation.SCALE}) {
+                float[] m = model.clone();
+                HeadlessImGuiBootstrap.mouse(gizmoPx[0], gizmoPx[1]);
+                boolean[] o = new boolean[1];
+                for (int f = 0; f < 3; f++) {
+                    HeadlessImGuiBootstrap.frame(() -> {
+                        gizmoWindow(viewArr, projArr, op, Mode.LOCAL, m);
+                        o[0] = ImGuizmo.isOver();
+                    });
+                }
+                over[i++] = o[0];
+            }
+            assertTrue(over[0] || over[1], "mouse at the projected bounds center hovers the native gizmo");
+            HeadlessImGuiBootstrap.mouse(5, 5);
+            boolean[] far = new boolean[1];
+            float[] m2 = model.clone();
+            for (int f = 0; f < 2; f++) {
+                HeadlessImGuiBootstrap.frame(() -> {
+                    gizmoWindow(viewArr, projArr, Operation.TRANSLATE, Mode.LOCAL, m2);
+                    far[0] = ImGuizmo.isOver();
+                });
+            }
+            assertFalse(far[0], "mouse in the corner does not hover the gizmo");
+            return version + ", " + frames + " frames, gizmo px (" + Math.round(gizmoPx[0]) + "," + Math.round(gizmoPx[1])
+                    + ") == bounds center, hover T=" + over[0] + " S=" + over[1];
+        });
+    }
+
+    private static void gizmoWindow(float[] view, float[] proj, int op, int mode, float[] model) {
+        ImGui.setNextWindowPos(0, 0);
+        ImGui.setNextWindowSize(HeadlessImGuiBootstrap.WIDTH, HeadlessImGuiBootstrap.HEIGHT);
+        int flags = imgui.moulberry90.flag.ImGuiWindowFlags.NoDecoration | imgui.moulberry90.flag.ImGuiWindowFlags.NoBackground;
+        if (ImGui.begin("Main##headless", flags)) {
+            ImGuizmo.setOrthographic(false);
+            ImGuizmo.setDrawList();
+            ImGuizmo.setRect(0, 0, HeadlessImGuiBootstrap.WIDTH, HeadlessImGuiBootstrap.HEIGHT);
+            ImGuizmo.enable(true);
+            ImGuizmo.manipulate(view, proj, op, mode, model);
+        }
+        ImGui.end();
+    }
+
+    @Test
+    void f04RealNativeImGuiPanelsMenusAndKeyShapes() throws Exception {
+        feature("F04", "Real ImGui render: Properties, Add dialog, PropMenus, key shapes", () -> {
+            String version = requireImGui();
+            String id = placeOffOrigin(BOX, new Vector3d(0, 64, 0));
+            ui.select(id);
+            UiHeadlessAccess access = new UiHeadlessAccess(ui);
+            int[] shapes = new int[1];
+            HeadlessImGuiBootstrap.FrameStats keys = HeadlessImGuiBootstrap.frame(() -> shapes[0] = access.drawAllKeyShapes());
+            assertEquals(InterpolationMode.values().length, shapes[0]);
+            assertTrue(keys.valid() && keys.vertices() > 0 && keys.indices() > 0, "key shapes drew geometry");
+            HeadlessImGuiBootstrap.FrameStats menus = HeadlessImGuiBootstrap.frame(access::renderPropMenuItems);
+            assertTrue(menus.vertices() > 0, "PropMenus gizmo / pivot items drew");
+            HeadlessImGuiBootstrap.FrameStats props = null;
+            String propsNote;
+            try {
+                for (int f = 0; f < 2; f++) {
+                    props = HeadlessImGuiBootstrap.frame(() -> access.renderPanels(true));
+                }
+                assertTrue(props.vertices() > 0, "Properties window drew");
+                propsNote = "properties vtx=" + props.vertices();
+            } catch (RuntimeException | LinkageError e) {
+                // the selected-prop body reads Flashback's live timeline cursor; without a client keep the shell
+                ui.select(null);
+                props = HeadlessImGuiBootstrap.frame(() -> access.renderPanels(true));
+                assertTrue(props.vertices() > 0, "Properties window shell drew");
+                propsNote = "properties shell vtx=" + props.vertices() + " (live cursor unavailable: "
+                        + e.getClass().getSimpleName() + ")";
+            }
+            access.openAddDialog();
+            HeadlessImGuiBootstrap.FrameStats add = null;
+            for (int f = 0; f < 2; f++) {
+                add = HeadlessImGuiBootstrap.frame(() -> access.renderPanels(false));
+            }
+            assertTrue(add.vertices() > 0, "Add 3D Object modal drew");
+            return version + ", keys vtx=" + keys.vertices() + ", menus vtx=" + menus.vertices() + ", " + propsNote
+                    + ", add-dialog vtx=" + add.vertices();
+        });
+    }
+
+    // ------------------------------------------------------------------ F05 shortcuts
+
+    static KeyContext ctx(boolean moving, boolean typing, boolean popup) {
+        return new KeyContext(true, typing, popup, moving, true, true, true, 'G');
+    }
+
+    @Test
+    void f05QwertyAzertyShortcutRouting() throws Exception {
+        feature("F05", "QWERTY + AZERTY shortcuts (Ctrl+Z/Y/Shift+Z/C/V, T/R/S)", () -> {
+            KeyContext edit = ctx(false, false, false);
+            // intercepted (shouldPassToMinecraft -> false) while editing
+            assertEquals(EditorShortcut.UNDO, EditorKeyRouter.classify(edit, 90, "z", false, true, false), "QWERTY Ctrl+Z");
+            assertEquals(EditorShortcut.UNDO, EditorKeyRouter.classify(edit, 87, "z", false, true, false), "AZERTY Ctrl+Z");
+            assertEquals(EditorShortcut.REDO, EditorKeyRouter.classify(edit, 89, "y", false, true, false), "Ctrl+Y");
+            assertEquals(EditorShortcut.REDO, EditorKeyRouter.classify(edit, 87, "z", true, true, false), "AZERTY Ctrl+Shift+Z");
+            assertEquals(EditorShortcut.COPY, EditorKeyRouter.classify(edit, 67, "c", false, true, false), "Ctrl+C");
+            assertEquals(EditorShortcut.PASTE, EditorKeyRouter.classify(edit, 86, "v", false, true, false), "Ctrl+V");
+            assertEquals(EditorShortcut.GIZMO_TRANSLATE, EditorKeyRouter.classify(edit, 84, "t", false, false, false));
+            assertEquals(EditorShortcut.GIZMO_ROTATE, EditorKeyRouter.classify(edit, 82, "r", false, false, false));
+            assertEquals(EditorShortcut.GIZMO_SCALE, EditorKeyRouter.classify(edit, 83, "s", false, false, false));
+            assertEquals(EditorShortcut.TOGGLE_INSPECTOR, EditorKeyRouter.classify(edit, 71, "g", true, true, false));
+            // pass through while flying (ZQSD / WASD) or typing
+            for (KeyContext c : List.of(ctx(true, false, false), ctx(false, true, false))) {
+                for (int[] k : new int[][] {{87, 'z'}, {83, 's'}, {65, 'q'}, {68, 'd'}, {84, 't'}, {82, 'r'}}) {
+                    assertNull(EditorKeyRouter.classify(c, k[0], String.valueOf((char) k[1]), false, false, false));
+                }
+                assertNull(EditorKeyRouter.classify(c, 87, "z", false, true, false), "Ctrl+Z while flying / typing");
+            }
+            assertNull(EditorKeyRouter.classify(ctx(false, false, true), 84, "t", false, false, false), "popup open");
+            assertEquals(EditorShortcut.REDO, EditorKeyRouter.classify(ctx(false, false, true), 87, "z", true, true, false));
+            assertNull(EditorKeyRouter.classify(new KeyContext(true, false, false, false, false, false, false, 'G'),
+                    84, "t", false, false, false), "T without a selection stays Minecraft's");
+            assertTrue(EditorKeyRouter.layoutRemapped(87, "z"));
+            assertFalse(EditorKeyRouter.layoutRemapped(90, "z"));
+            assertTrue(EditorKeyRouter.ctrlOrCmd(EditorKeyRouter.MOD_SUPER, true));
+            assertFalse(EditorKeyRouter.ctrlOrCmd(EditorKeyRouter.MOD_SUPER, false));
+
+            // draining the queue against the real controller
+            String a = ui.addProp(BOX, null, new Vector3d(0, 64, 0));
+            String b = ui.addProp(BOX, null, new Vector3d(5, 64, 0));
+            ui.select(a);
+            EditorKeyRouter router = new EditorKeyRouter();
+            int[] undos = new int[1];
+            int[] redos = new int[1];
+            EditorKeyRouter.Handler h = new EditorKeyRouter.Handler() {
+                @Override public void undo() { undos[0]++; ui.undo(); }
+                @Override public void redo() { redos[0]++; ui.redo(); }
+                @Override public void copy() { }
+                @Override public void paste() { }
+                @Override public void gizmo(GizmoOp op) { ui.setGizmoOp(op); }
+                @Override public void toggleInspector() { }
+            };
+            KeyContext live = new KeyContext(true, false, false, false, ui.selectedId() != null, false, false, 'G');
+            List<GizmoOp> seen = new ArrayList<>();
+            for (String k : List.of("r", "s", "t")) {
+                router.onPress(live, k.toUpperCase().charAt(0), k, false, false, false);
+                router.drain(1, h);
+                seen.add(ui.gizmoOp());
+            }
+            assertEquals(List.of(GizmoOp.ROTATE, GizmoOp.SCALE, GizmoOp.TRANSLATE), seen);
+
+            // QWERTY Ctrl+Z: Flashback's keybind path handles it (frame 10) -> queue skips it
+            router.onPress(live, 90, "z", false, true, false);
+            router.markHistoryHandled(10);
+            ui.undo(); // native path: removes prop b
+            router.drain(10, h);
+            router.drain(10, h); // second drain point in the same frame (overlay)
+            assertEquals(0, undos[0], "QWERTY undo ran once (native path only)");
+            assertNull(scene.findProp(b));
+            // AZERTY Ctrl+Z (key 87 "z"): only the queue sees it -> exactly one undo
+            router.onPress(live, 87, "z", false, true, false);
+            router.drain(11, h);
+            router.drain(11, h);
+            assertEquals(1, undos[0], "AZERTY undo ran exactly once");
+            assertNull(scene.findProp(a));
+            // AZERTY Ctrl+Shift+Z -> one redo
+            router.onPress(live, 87, "z", true, true, false);
+            router.drain(12, h);
+            assertEquals(1, redos[0]);
+            assertNotNull(scene.findProp(a));
+            // two presses in one frame never double-undo; the queue is bounded
+            router.offer(new KeyPress(EditorShortcut.UNDO, true));
+            router.offer(new KeyPress(EditorShortcut.UNDO, true));
+            router.drain(13, h);
+            assertEquals(2, undos[0], "at most one undo per frame");
+            for (int i = 0; i < 100; i++) {
+                router.offer(new KeyPress(EditorShortcut.GIZMO_SCALE, false));
+            }
+            assertEquals(EditorKeyRouter.MAX_QUEUE, router.queued());
+            return "10 intercept routes, 13 pass-through routes, T/R/S drained, undo/redo exactly once per press";
+        });
+    }
+
+    // ------------------------------------------------------------------ F06 .. F20
+
+    @Test
+    void f06UnifiedUndoRedoAndRecency() throws Exception {
+        feature("F06", "Unified undo/redo (add/dup/scope/hide/delete/drag) + recency", () -> {
+            String a = ui.addProp(BOX, null, new Vector3d(1, 64, 1));
+            String dup = ui.duplicate(a);
+            assertTrue(ui.moveToScene(dup, "street"));
+            assertTrue(ui.setHiddenInReplay(dup, true));
+            evaluate(a);
+            gizmoDrag(a, new Matrix4f().translation(0, 3, 0), new Vector3d(0, 64, 0));
+            assertTrue(ui.delete(a));
+            assertEquals(6, ui.undoDepth());
+            List<String> labels = new ArrayList<>();
+            while (ui.canUndo()) {
+                labels.add(ui.undoLabel());
+                assertTrue(ui.undo());
+            }
+            assertEquals(List.of("Delete Prop", "Move Prop", "Hide in Replay", "Move Scope", "Duplicate Prop", "Add Prop"), labels);
+            assertTrue(scene.listEditableProps().isEmpty());
+            while (ui.canRedo()) {
+                assertTrue(ui.redo());
+            }
+            assertNull(scene.findProp(a), "redo re-applied the delete");
+            assertEquals("street", scene.findProp(dup).sceneName());
+            assertTrue(scene.isSharedPropHidden(dup));
+            long fb = HistorySeq.next(); // a Flashback edit after every glTF edit
+            assertEquals(Side.FLASHBACK, FlashbackUndoTracker.chooseUndo(ui.canUndo(), ui.peekUndoSeq(), true, fb));
+            ui.addProp(BOX, null, new Vector3d());
+            assertEquals(Side.GLTF, FlashbackUndoTracker.chooseUndo(ui.canUndo(), ui.peekUndoSeq(), true, fb));
+            return "6 transactions undone/redone in order; recency picks the newest side";
+        });
+    }
+
+    @Test
+    void f07CameraToolsOnOffOriginProps() throws Exception {
+        feature("F07", "Camera tools pivot-aware (Snap/Front/Face/Upright/Aim)", () -> {
+            CameraPose cam = CameraPose.of(new Vector3d(3, 70, 8), new Quaternionf().rotationYXZ(0.6f, -0.3f, 0f));
+            StringBuilder d = new StringBuilder();
+            for (String model : offOriginModels()) {
+                String id = placeOffOrigin(model, new Vector3d(-4, 64, 2));
+                Vector3d c0 = center(evaluate(id).worldBounds());
+                assertTrue(ui.faceCamera(id, cam, 0));
+                near(c0, center(evaluate(id).worldBounds()), EPS, model + " face keeps center");
+                assertTrue(ui.faceCameraUpright(id, cam, 0));
+                near(c0, center(evaluate(id).worldBounds()), EPS, model + " upright keeps center");
+                assertTrue(ui.aimAtCamera(id, cam, 0));
+                near(c0, center(evaluate(id).worldBounds()), EPS, model + " aim keeps center");
+                assertTrue(ui.resetRotation(id, 0));
+                near(c0, center(evaluate(id).worldBounds()), EPS, model + " reset rotation keeps center");
+                assertTrue(ui.placeInFrontOfCamera(id, cam, 0));
+                near(CameraAlignment.inFront(cam, CameraAlignment.FRONT_DISTANCE), center(evaluate(id).worldBounds()), 1e-3,
+                        model + " in front");
+                assertTrue(ui.snapToCamera(id, cam, 0));
+                near(new Vector3d(cam.eye()), center(evaluate(id).worldBounds()), 1e-3, model + " snap to camera");
+                d.append(model).append(" ok; ");
+                ui.delete(id);
+            }
+            return d.toString().trim();
+        });
+    }
+
+    @Test
+    void f08MultiModelZipEntries() throws Exception {
+        feature("F08", "Multi-model .zip!/entry.glb listing + loading", () -> {
+            TestAssets.multiModelZip(dir.resolve(ClientSceneController.MODELS_DIR).resolve("pack.zip"));
+            open(UUID_B);
+            List<String> files = scene.getAvailableModelFiles();
+            assertTrue(files.containsAll(List.of("pack.zip!/a.glb", "pack.zip!/sub/b.glb")), files.toString());
+            String a = ui.addProp("pack.zip!/a.glb", null, new Vector3d());
+            String b = ui.addProp("pack.zip!/sub/b.glb", null, new Vector3d(2, 0, 0));
+            evaluate(a);
+            assertNull(scene.getPropLoadError(a));
+            assertNull(scene.getPropLoadError(b));
+            assertFalse(ui.restModelBounds("pack.zip!/sub/b.glb").isEmpty());
+            return files.size() + " model entries, both zip entries load";
+        });
+    }
+
+    static float sumX(PosedInstance p) {
+        float s = 0;
+        for (PosedPrimitive pp : p.posedPrimitives()) {
+            float[] v = pp.posedPositions();
+            for (int i = 0; i < v.length; i += 3) {
+                s += v[i];
+            }
+        }
+        return s;
+    }
+
+    @Test
+    void f09SkinnedAnimationAndBoneOverride() throws Exception {
+        feature("F09", "Skinned 2-bone animation + bone track override", () -> {
+            String id = ui.addProp(RIG, null, new Vector3d());
+            ui.edit(id, p -> {
+                p.clipName = TestAssets.RIG_CLIP;
+                p.playMode = com.flashbackgltf.core.timeline.PlayMode.LOOP;
+            });
+            env.tick = 0;
+            float rest = sumX(evaluate(id));
+            env.tick = 10; // 0.5 s into the 1 s clip
+            float mid = sumX(evaluate(id));
+            assertTrue(Math.abs(mid - rest) > 1e-3, "clip animates skinned vertices");
+            assertTrue(ui.setBoneKeyframe(id, TestAssets.RIG_BONE_YAW, 10, new Vector3f(0, 45, 0), InterpolationMode.LINEAR));
+            float overridden = sumX(evaluate(id));
+            assertTrue(Math.abs(overridden - mid) > 1e-3, "bone override changes the pose");
+            env.tick = 0;
+            return String.format("sumX rest=%.3f clip=%.3f override=%.3f", rest, mid, overridden);
+        });
+    }
+
+    @Test
+    void f10SmoothThreeKeyRotationIsContinuous() throws Exception {
+        feature("F10", "Smooth 3-key rotation is continuous (Squad)", () -> {
+            List<TransformKeyframe> keys = List.of(
+                    new TransformKeyframe(0, new Vector3d(), new Quaternionf(), new Vector3f(1), InterpolationMode.SMOOTH),
+                    new TransformKeyframe(20, new Vector3d(), new Quaternionf().rotationY(1.5f), new Vector3f(1), InterpolationMode.SMOOTH),
+                    new TransformKeyframe(40, new Vector3d(), new Quaternionf().rotationY(1.5f).rotateX(1.2f), new Vector3f(1),
+                            InterpolationMode.SMOOTH));
+            Quaternionf prev = null;
+            double maxStep = 0;
+            for (int i = 0; i <= 400; i++) {
+                Quaternionf q = new Quaternionf();
+                assertTrue(TrackEvaluator.evaluateTransform(keys, i * 0.1, new Vector3d(), q, new Vector3f()));
+                if (prev != null) {
+                    maxStep = Math.max(maxStep, prev.difference(q, new Quaternionf()).angle());
+                }
+                prev = q;
+            }
+            assertTrue(maxStep < 0.05, "no jump between 0.1-tick samples: " + maxStep);
+            return String.format("max step %.4f rad over 400 samples", maxStep);
+        });
+    }
+
+    @Test
+    void f11PerReplayCollapseAndColourIsolation() throws Exception {
+        feature("F11", "Per-replay collapse / colour isolation of shared props", () -> {
+            String s = ui.addProp(BOX, "street", new Vector3d());
+            boolean expandedA = !scene.isPropExpanded(s);
+            assertTrue(ui.toggleCollapsed(s));
+            assertEquals(expandedA, scene.isPropExpanded(s));
+            assertTrue(ui.setTrackColour(s, 0x33AAFF));
+            ReplayGltfState rb = new ReplayGltfState(UUID_B);
+            rb.linkedScenes.add("street");
+            new SidecarStore(dir).saveReplay(rb);
+            open(UUID_B);
+            assertNotNull(scene.findProp(s), "shared prop visible in B");
+            assertEquals(!expandedA, scene.isPropExpanded(s), "B keeps its own expand state");
+            assertNull(scene.trackColourOf(scene.findProp(s).prop()), "B has no colour override");
+            open(UUID_A);
+            assertEquals(expandedA, scene.isPropExpanded(s));
+            assertEquals(0x33AAFF, scene.trackColourOf(scene.findProp(s).prop()));
+            return "replay A expanded=" + expandedA + " colour=#33AAFF, replay B untouched";
+        });
+    }
+
+    @Test
+    void f12AtomicSidecarSave() throws Exception {
+        feature("F12", "Atomic sidecar save (no temp leftovers, round trip)", () -> {
+            String id = ui.addProp(BOX, null, new Vector3d(1.5, 2.5, 3.5));
+            SidecarStore store = new SidecarStore(dir);
+            ReplayGltfState back = store.loadReplay(UUID_A);
+            assertEquals(1, back.props.size());
+            assertEquals(id, back.props.get(0).id);
+            try (var files = Files.list(store.statesDir())) {
+                List<String> names = files.map(p -> p.getFileName().toString()).toList();
+                assertTrue(names.stream().noneMatch(n -> n.endsWith(".tmp")), names.toString());
+            }
+            return "gltf_states/" + store.replayPath(UUID_A).getFileName();
+        });
+    }
+
+    @Test
+    void f13InsideRoomRayObbPicking() throws Exception {
+        feature("F13", "Ray-OBB picking: props inside an enclosing room win", () -> {
+            Bounds3f unit = new Bounds3f(-0.5f, -0.5f, -0.5f, 0.5f, 0.5f, 0.5f);
+            GizmoMath.PickCandidate room = new GizmoMath.PickCandidate("room",
+                    new Matrix4d().translation(0, 0, 0).scale(20), unit);
+            GizmoMath.PickCandidate chair = new GizmoMath.PickCandidate("chair", new Matrix4d().translation(0, 0, -4), unit);
+            Vector3d eye = new Vector3d(0, 0, 0);
+            assertEquals("chair", GizmoMath.pick(eye, new Vector3d(0, 0, -1), List.of(room, chair), Double.POSITIVE_INFINITY));
+            assertEquals("room", GizmoMath.pick(eye, new Vector3d(0, 0, 1), List.of(room, chair), Double.POSITIVE_INFINITY));
+            assertNull(GizmoMath.pick(eye, new Vector3d(0, 0, -1), List.of(chair), 2.0), "block occluder in front");
+            return "chair picked through the room, room picked elsewhere, occluder respected";
+        });
+    }
+
+    @Test
+    void f14NegativeAndMinimumScaleGuards() throws Exception {
+        feature("F14", "Negative scale kept on its axis + min |scale| clamp", () -> {
+            Vector3f ref = new Vector3f(1, -1, 1);
+            Vector3f lp = new Vector3f(2.5f, 4f, 5f);
+            float[] m = GizmoMath.modelMatrixWithPivot(new Vector3d(1, 2, 3), new Quaternionf().rotationY(0.4f), ref, lp, 0, 0, 0,
+                    new float[16]);
+            Vector3d p = new Vector3d();
+            Quaternionf r = new Quaternionf();
+            Vector3f s = new Vector3f();
+            GizmoMath.decomposeWithPivot(m, 0, 0, 0, lp, p, r, s, ref);
+            assertTrue(s.distance(ref) < 1e-5, "sign stays on Y: " + s);
+            near(new Vector3d(1, 2, 3), p, 1e-5, "position");
+            Vector3f tiny = GizmoMath.clampScale(new Vector3f(0f, -1e-9f, Float.NaN));
+            assertEquals(GizmoMath.MIN_ABS_SCALE, tiny.x);
+            assertEquals(-GizmoMath.MIN_ABS_SCALE, tiny.y);
+            assertEquals(GizmoMath.MIN_ABS_SCALE, tiny.z);
+            String id = ui.addProp(BOX, null, new Vector3d());
+            assertTrue(ui.applyTransform(id, new Vector3d(), new Quaternionf(), new Vector3f(0, 0, 0), 0));
+            assertTrue(scene.findProp(id).prop().scale.x >= GizmoMath.MIN_ABS_SCALE);
+            return "(1,-1,1) round trips through the pivot gizmo; zero scale clamps to 1e-4";
+        });
+    }
+
+    @Test
+    void f15MixinHooksPinnedToRealJars() throws Exception {
+        feature("F15", "Mixin hooks incl. MixinCustomImGuiImplGlfw resolve in real jars", () -> {
+            String json;
+            try (InputStream in = getClass().getClassLoader().getResourceAsStream("flashback_gltf.mixins.json")) {
+                assertNotNull(in);
+                json = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            assertTrue(json.contains("\"MixinCustomImGuiImplGlfw\""));
+            Map<String, String> required = new LinkedHashMap<>();
+            required.put("com/moulberry/flashback/editor/ui/CustomImGuiImplGlfw", "shouldPassToMinecraft(Limgui/moulberry90/ImGuiIO;JIII)Z");
+            required.put("com/moulberry/flashback/editor/ui/CustomImGuiImplGlfw#", "keyCallback(JIIII)V");
+            required.put("com/moulberry/flashback/editor/ui/windows/TimelineWindow",
+                    "handleKeyPresses(Lcom/moulberry/flashback/playback/ReplayServer;II)V");
+            required.put("com/moulberry/flashback/editor/ui/ReplayUI", "isActive()Z");
+            for (Map.Entry<String, String> e : required.entrySet()) {
+                String owner = e.getKey().replace("#", "");
+                ClassModel cm;
+                try (InputStream in = getClass().getClassLoader().getResourceAsStream(owner + ".class")) {
+                    assertNotNull(in, owner);
+                    cm = ClassFile.of().parse(in.readAllBytes());
+                }
+                String sel = e.getValue();
+                String name = sel.substring(0, sel.indexOf('('));
+                String desc = sel.substring(sel.indexOf('('));
+                assertTrue(cm.methods().stream().anyMatch(m -> m.methodName().stringValue().equals(name)
+                        && m.methodType().stringValue().equals(desc)), owner + "." + sel);
+            }
+            return required.size() + " hook targets verified (full check: MixinBytecodeTargetTest)";
+        });
+    }
+
+    @Test
+    void f16ModelOriginPivotModeKeepsLegacyGizmo() throws Exception {
+        feature("F16", "Pivot toggle: Model Origin = legacy origin gizmo", () -> {
+            String id = placeOffOrigin(BOX, new Vector3d(7, 64, 7));
+            evaluate(id);
+            assertEquals(PivotMode.BOUNDS_CENTER, ui.pivotMode(), "default");
+            assertTrue(ui.localPivot(id).length() > 1f);
+            ui.setPivotMode(PivotMode.MODEL_ORIGIN);
+            assertEquals(0f, ui.localPivot(id).length());
+            near(new Vector3d(7, 64, 7), ui.worldPivot(id, 0), 1e-9, "origin pivot");
+            ui.setPivotMode(PivotMode.BOUNDS_CENTER);
+            return "bounds pivot " + ui.localPivot(id) + ", origin pivot (0,0,0)";
+        });
+    }
+
+    @Test
+    void f17DragPivotLatch() throws Exception {
+        feature("F17", "Pivot latched for the whole drag", () -> {
+            String id = placeOffOrigin(BOX, new Vector3d(0, 64, 0));
+            evaluate(id);
+            ui.select(id);
+            Vector3f before = ui.localPivot(id);
+            ui.beginDrag();
+            ui.setPivotMode(PivotMode.MODEL_ORIGIN); // pivot source changes mid-drag
+            assertEquals(before, ui.localPivot(id), "latched");
+            ui.endDrag();
+            assertEquals(0f, ui.localPivot(id).length(), "released");
+            ui.setPivotMode(PivotMode.BOUNDS_CENTER);
+            return "latched " + before;
+        });
+    }
+
+    @Test
+    void f18EulerRoundTrip() throws Exception {
+        feature("F18", "Inspector Euler <-> quaternion round trip", () -> {
+            Vector3f deg = new Vector3f(30, -45, 60);
+            Quaternionf q = GizmoMath.eulerDegreesToQuat(deg, new Quaternionf());
+            Vector3f back = GizmoMath.quatToEulerDegrees(q, new Vector3f());
+            assertTrue(GizmoMath.sameRotation(q, GizmoMath.eulerDegreesToQuat(back, new Quaternionf()), 1e-6f));
+            return "XYZ " + deg + " -> " + back;
+        });
+    }
+
+    @Test
+    void f19InGameSelfTestSuitePasses() throws Exception {
+        feature("F19", "In-game self-test suite (SelfTestSuite) all PASS", () -> {
+            Path sandbox = Files.createTempDirectory(dir, "selftest");
+            SelfTestSuite.Report r = SelfTestSuite.run(sandbox, null);
+            List<String> failed = r.checks().stream().filter(c -> !c.passed()).map(c -> c.id() + " " + c.detail()).toList();
+            assertTrue(r.allPassed(), failed.toString());
+            return r.passed() + "/" + r.total() + " checks";
+        });
+    }
+
+    @Test
+    void f20DeterministicEvaluation() throws Exception {
+        feature("F20", "Deterministic evaluation (same tick -> identical pose)", () -> {
+            String id = ui.addProp(RIG, null, new Vector3d(1, 2, 3));
+            ui.edit(id, p -> {
+                p.clipName = TestAssets.RIG_CLIP;
+                p.playMode = com.flashbackgltf.core.timeline.PlayMode.LOOP;
+                p.nodeRotationTracks.put(TestAssets.RIG_BONE_PITCH, new KeyframeTrack<>(List.of(
+                        new Keyframe<>(0.0, new Vector3f(0, 0, 10), InterpolationMode.SMOOTH),
+                        new Keyframe<>(20.0, new Vector3f(0, 0, 40), InterpolationMode.SMOOTH))));
+            });
+            PropDefinition p = scene.findProp(id).prop();
+            float[] a = SelfTestSuite.pose(ui.assetOf(id), p, 7.25).posedPrimitives()[0].posedPositions().clone();
+            float[] b = SelfTestSuite.pose(ui.assetOf(id), p, 7.25).posedPrimitives()[0].posedPositions().clone();
+            assertTrue(Arrays.equals(a, b));
+            return a.length / 3 + " vertices bit-identical at tick 7.25";
+        });
+    }
+
+    @Test
+    void f21SelfTestAssetsRestBounds() throws Exception {
+        feature("F21", "Self-test assets: off-origin box + rigged column", () -> {
+            Bounds3f b = ui.restModelBounds(BOX);
+            assertEquals(SelfTestAssets.BOX_MIN[1], b.minY(), 1e-6);
+            assertEquals(SelfTestAssets.BOX_MAX[2], b.maxZ(), 1e-6);
+            return "rest bounds " + b;
+        });
+    }
+
+    @Test
+    void f22SnapAndEditHistoryBounds() throws Exception {
+        feature("F22", "Gizmo snapping values + bounded undo history", () -> {
+            assertEquals(15f, GizmoMath.snapValues(GizmoOp.ROTATE, 1f)[0]);
+            assertEquals(1f / 16f, GizmoMath.snapValues(GizmoOp.SCALE, 1f)[0]);
+            assertEquals(2.0625, GizmoMath.snap(2.07, GizmoMath.SNAP_SIXTEENTH), 1e-12);
+            String id = ui.addProp(BOX, null, new Vector3d());
+            for (int i = 0; i < EditHistory.MAX + 20; i++) {
+                ui.rename(id, "n" + i);
+            }
+            assertEquals(EditHistory.MAX, ui.undoDepth());
+            return "snap 1/16, 15 deg, 1/16; history capped at " + EditHistory.MAX;
+        });
+    }
+}

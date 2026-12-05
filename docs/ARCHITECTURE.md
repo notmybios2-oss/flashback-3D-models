@@ -107,23 +107,29 @@ a key to the next one.
 - `EditHistory` (+ `HistorySeq`, `FlashbackUndoTracker`): our undo/redo stack. Flashback's `EditorScene` history is
   a closed set of serialisable actions and cannot hold ours, so `Ctrl+Z` / `Ctrl+Y` are arbitrated by recency: whichever
   history (ours or Flashback's) had the most recent entry is undone / redone. `MixinEditorScene` feeds the sequence.
-- `GizmoOverlay` + `GizmoMath`: ImGuizmo gizmos, outlines, placement preview; `ViewportPicker` logic (ray vs oriented
-  bounding box of the posed bounds) lives in `GizmoMath`.
+- `GizmoOverlay` + `GizmoMath`: ImGuizmo gizmos (anchored at `Bounds Center` by default so off-origin CAD/Sketchfab
+  models rotate and scale in place, with optional `Model Origin` pivot mode), outlines, bottom-center placement preview,
+  and ray-OBB picking.
 - `GltfTimelineUi` + `TimelineTrackModel` + `TimelineLayout`: "Option A", native rows inside Flashback's
   `TimelineWindow`; we never register custom keyframe types with Flashback.
-- `EditorPanels`, `PropMenus`, `GltfEditorUi`, `CameraAlignment`, `CameraPose`, `FlashbackKeybinds`: windows, shared
-  menus, hotkeys, camera maths, rebindable Flashback keybinds.
+- `EditorPanels`, `PropMenus`, `GltfEditorUi`, `EditorKeyRouter`, `CameraAlignment`, `CameraPose`, `FlashbackKeybinds`,
+  `ClientSelfTestRunner` / `SelfTestSuite`: windows, shared menus, layout-aware (QWERTY + AZERTY) shortcut routing,
+  camera maths, rebindable Flashback keybinds, and 1-click in-game automated self-test.
 
 ### `mixin`
-All optional (`require = 0`), `try/catch` wrapped, verified by `MixinBytecodeTargetTest`.
+All optional (`require = 0`), `try/catch` wrapped, verified by `MixinBytecodeTargetTest` and `FeaturePassMatrixTest`
+(which also boots Flashback's bundled native Dear ImGui + ImGuizmo JNI headless in JUnit).
 - `MixinLevelRenderer`: main-pass prop submission.
 - `MixinShadowRenderer`: Iris shadow pass (applied only if Iris is loaded, via `FlashbackGltfMixinPlugin`).
-- `MixinMainMenuBar`: the glTF menu.
+- `MixinMainMenuBar`: the glTF menu (including `Run Automated Self-Test`).
 - `MixinReplayUI`, 4 stages in order: (A) `ImGuizmo.beginFrame` after `ImGui.newFrame`; (B) gizmo / outline / preview
   inside the "Main" window before input handling; (C) head of `handleBasicInputs`: gizmo clicks, placement, picking;
   (D) after `TimelineWindow.render`: windows, popups, hotkeys.
 - `MixinTimelineWindow`: row height, headers, keyframes, drag / box select, popups, `Add Element > 3D Object`.
 - `MixinEditorScene` (+ `EditorSceneAccessor`, `EditorSceneHistoryAccessor`): undo arbitration with Flashback.
+- `MixinCustomImGuiImplGlfw`: intercepts `shouldPassToMinecraft` and `keyCallback` so editor shortcuts (`T`/`R`/`S`,
+  `Ctrl+Z`/`Y`/`Shift+Z`, `Ctrl+C`/`V`) work across QWERTY and AZERTY layouts without triggering Minecraft chat, walk,
+  or Iris shader reload when the camera is not being flown.
 
 ## 4. Sidecar JSON reference (`schemaVersion: 1`)
 

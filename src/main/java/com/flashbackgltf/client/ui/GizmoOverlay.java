@@ -172,7 +172,9 @@ final class GizmoOverlay {
         Quaternionf rot = new Quaternionf();
         Vector3f scale = new Vector3f();
         ctl.currentTransform(id, LiveEditorContext.cursorTick(), pos, rot, scale);
-        GizmoMath.modelMatrix(pos, rot, scale, cam.x, cam.y, cam.z, modelArr);
+        // M7: the gizmo sits on the pivot (bounds center by default), latched for the whole drag
+        Vector3f pivot = ctl.localPivot(id);
+        GizmoMath.modelMatrixWithPivot(pos, rot, scale, pivot, cam.x, cam.y, cam.z, modelArr);
         System.arraycopy(modelArr, 0, before, 0, 16);
         view.get(viewArr);
         proj.get(projArr);
@@ -210,7 +212,7 @@ final class GizmoOverlay {
                 Quaternionf nr = new Quaternionf();
                 Vector3f ns = new Vector3f();
                 // B7: the scale that built this frame's matrix is the sign reference (negative stays on its axis)
-                GizmoMath.decompose(modelArr, cam.x, cam.y, cam.z, np, nr, ns, scale);
+                GizmoMath.decomposeWithPivot(modelArr, cam.x, cam.y, cam.z, pivot, np, nr, ns, scale);
                 ctl.applyTransform(id, np, nr, ns, LiveEditorContext.cursorTick());
             }
         } else if (wasDragging) {
@@ -241,12 +243,35 @@ final class GizmoOverlay {
                 if (GizmoMath.projectSegment(viewProj, rect, rx, ry, rz, rx, ry + 2 * s, rz, seg)) {
                     draw.addLine(seg[0], seg[1], seg[2], seg[3], PREVIEW_COLOUR, 2f);
                 }
+                // M7: where the model will land (bottom-center of its bounds on the hit point)
+                Bounds3f mb = ctl.placementBounds();
+                if (mb != null && !mb.isEmpty()) {
+                    Vector3d at = GizmoMath.bottomCenterPlacement(hit, new Quaternionf(), new Vector3f(1f, 1f, 1f), mb,
+                            new Vector3d());
+                    drawBox(draw, rect, mb, (float) (at.x - cam.x), (float) (at.y - cam.y), (float) (at.z - cam.z),
+                            OUTLINE_COLOUR);
+                }
             }
         }
         EditorUiController.Placement p = ctl.placement();
         draw.addText(rect.x() + 8, rect.y() + 8, PREVIEW_COLOUR,
                 "Click to place " + p.modelPath() + (p.sceneName() == null ? " [Per-Replay]" : " [Shared: " + p.sceneName() + "]")
                         + "  (Esc / right-click: cancel)");
+    }
+
+    /** Wireframe of model bounds translated by a camera-relative offset (identity rotation, scale 1). */
+    private void drawBox(ImDrawList draw, GizmoMath.Rect rect, Bounds3f b, float ox, float oy, float oz, int col) {
+        float[] c = GizmoMath.boxCorners(b.minX() + ox, b.minY() + oy, b.minZ() + oz,
+                b.maxX() + ox, b.maxY() + oy, b.maxZ() + oz);
+        float[] seg = new float[4];
+        int[] e = GizmoMath.BOX_EDGES;
+        for (int i = 0; i < e.length; i += 2) {
+            int a = e[i] * 3;
+            int d = e[i + 1] * 3;
+            if (GizmoMath.projectSegment(viewProj, rect, c[a], c[a + 1], c[a + 2], c[d], c[d + 1], c[d + 2], seg)) {
+                draw.addLine(seg[0], seg[1], seg[2], seg[3], col, 1.5f);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ Hook C
