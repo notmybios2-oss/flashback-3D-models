@@ -76,6 +76,8 @@ final class GltfTimelineUi {
 
     private String renamingId;
     private boolean renameFocus;
+    /** Mouse over the glTF timeline rows this frame (GLFW key routing snapshot). */
+    private boolean rowsHovered;
     private final ImString renameBuf = new ImString(128);
 
     private String trackPopupId;
@@ -136,6 +138,14 @@ final class GltfTimelineUi {
 
     // ------------------------------------------------------------------ row headers
 
+    boolean rowsHovered() {
+        return rowsHovered;
+    }
+
+    void resetFrameCapture() {
+        rowsHovered = false;
+    }
+
     void renderRows(TimelineLayout l, float x, float contentY, int cursorTicks, int middleX) {
         List<Row> rs = rows();
         float lh = lineHeight();
@@ -145,6 +155,11 @@ final class GltfTimelineUi {
         int sepColour = ImGui.getColorU32(ImGuiCol.Separator);
         ClientSceneController scene = ctl.scene();
         String selected = ctl.selectedId();
+        if (!rs.isEmpty()) {
+            float rowsTop = contentY + 2f + l.vanillaTracks * lh;
+            rowsHovered = ImGui.isWindowHovered() && ImGui.isMouseHoveringRect(x, rowsTop,
+                    x + Math.max(middleX, ImGui.getWindowWidth()), rowsTop + rs.size() * lh, false);
+        }
         for (int i = 0; i < rs.size(); i++) {
             Row row = rs.get(i);
             PropLocation loc = scene == null ? null : scene.findProp(row.propId());

@@ -57,6 +57,8 @@ final class GizmoOverlay {
     /** True when the gizmo was submitted this frame (ImGuizmo.isOver/isUsing are meaningful). */
     private boolean gizmoActiveThisFrame;
     private boolean viewportHovered;
+    /** Mouse over / dragging the gizmo this frame (published to the GLFW key routing snapshot). */
+    private boolean mouseCaptured;
     private boolean openViewportPopup;
 
     GizmoOverlay(EditorUiController ctl) {
@@ -72,6 +74,11 @@ final class GizmoOverlay {
         return viewportHovered;
     }
 
+    /** {@code ImGuizmo.isOver() || isUsing()} as sampled while the gizmo was submitted this frame. */
+    boolean mouseCaptured() {
+        return mouseCaptured;
+    }
+
     /** Consumes the "open the viewport context popup" request raised by a right-click pick. */
     boolean takeOpenViewportPopup() {
         boolean b = openViewportPopup;
@@ -84,6 +91,7 @@ final class GizmoOverlay {
     void beginFrame() {
         gizmoActiveThisFrame = false;
         viewportHovered = false;
+        mouseCaptured = false;
         ImGuizmo.setImGuiContext(ImGui.getCurrentContext());
         ImGuizmo.beginFrame();
     }
@@ -201,6 +209,7 @@ final class GizmoOverlay {
         }
         gizmoActiveThisFrame = true;
         boolean using = ImGuizmo.isUsing();
+        mouseCaptured = using || ImGuizmo.isOver();
         if (using && !wasDragging) {
             ctl.beginDrag();
         }

@@ -3,6 +3,7 @@ package com.flashbackgltf.client.e2e;
 import imgui.moulberry90.ImDrawData;
 import imgui.moulberry90.ImGui;
 import imgui.moulberry90.ImGuiIO;
+import imgui.moulberry90.assertion.ImAssertCallback;
 import imgui.moulberry90.extension.imguizmo.ImGuizmo;
 import imgui.moulberry90.internal.ImGuiContext;
 import imgui.moulberry90.type.ImInt;
@@ -13,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Real native Dear ImGui + ImGuizmo without a window, GLFW or OpenGL: extracts the OS native bundled in
@@ -20,6 +22,11 @@ import java.util.Locale;
  * {@code imgui.library.path} at it (the binding then {@code System.load}s it, once per JVM), creates a
  * context with a 1920x1080 display, builds the font atlas on the CPU and runs real
  * {@code newFrame()} / {@code ImGuizmo.beginFrame()} / {@code render()} frames.
+ *
+ * <p><b>Lethal assertion trap (M8).</b> A throwing {@link ImAssertCallback} is installed: every native
+ * {@code IM_ASSERT} becomes a Java {@link AssertionError} (the binding's {@code imAssert} only catches
+ * {@code Exception} before calling {@code System.exit}, so the error escapes) and is counted.
+ * {@link #withNullContext} reproduces the live {@code GLFW.glfwPollEvents()} state ({@code GImGui == NULL}).
  */
 final class HeadlessImGuiBootstrap {
 
@@ -27,6 +34,7 @@ final class HeadlessImGuiBootstrap {
     static final float HEIGHT = 1080f;
 
     private static ImGuiContext context;
+    private static final AtomicInteger ASSERTIONS = new AtomicInteger();
     private static String unavailable;
 
     private HeadlessImGuiBootstrap() {
@@ -84,6 +92,13 @@ final class HeadlessImGuiBootstrap {
             }
             io.getFonts().setTexID(1L);
             ImGuizmo.setImGuiContext(context);
+            ImGui.setAssertCallback(new ImAssertCallback() {
+                @Override
+                public void imAssertCallback(String assertion, int line, String file) {
+                    ASSERTIONS.incrementAndGet();
+                    throw new AssertionError("Dear ImGui native assertion: " + assertion + " at " + file + ":" + line);
+                }
+            });
             return null;
         } catch (IOException | RuntimeException | LinkageError e) {
             return unavailable = e.getClass().getSimpleName() + ": " + e.getMessage();
@@ -113,6 +128,25 @@ final class HeadlessImGuiBootstrap {
         }
         ImDrawData d = ImGui.getDrawData();
         return new FrameStats(d.getValid(), d.getCmdListsCount(), d.getTotalVtxCount(), d.getTotalIdxCount());
+    }
+
+    /** Native assertions trapped so far in this JVM. */
+    static int assertionCount() {
+        return ASSERTIONS.get();
+    }
+
+    /**
+     * Runs {@code body} with no current Dear ImGui context ({@code GImGui == NULL}), exactly like Flashback's
+     * GLFW callbacks inside {@code glfwPollEvents()}, then restores the previous context.
+     */
+    static synchronized void withNullContext(Runnable body) {
+        ImGuiContext previous = ImGui.getCurrentContext();
+        ImGui.setCurrentContext(new ImGuiContext(0L));
+        try {
+            body.run();
+        } finally {
+            ImGui.setCurrentContext(previous);
+        }
     }
 
     /** Moves the virtual mouse (applied on the next frame). */

@@ -209,11 +209,18 @@ All of them respect **Auto-Key** and are one undo step.
 
 | Key / setting | Effect |
 |---------------|--------|
-| `T` / `R` / `S` (object selected, camera not grabbed) | Translate, Rotate or Scale gizmo (layout-aware across QWERTY & AZERTY; disabled while flying the camera) |
+| `T` / `R` / `Alt+S` (object selected, camera not grabbed) | Translate, Rotate or Scale gizmo from anywhere (layout-aware across QWERTY & AZERTY; disabled while flying the camera) |
+| `S` (Scale) | Only while the mouse is over the gizmo, the **3D Object Properties** window or the glTF timeline rows. In the open viewport `S` is Flashback's fly-backwards key and always moves the camera. |
 | **Pivot: Bounds Center / Model Origin** | **Bounds Center** (default) centers the gizmo inside the yellow bounding box so off-origin CAD / Sketchfab models rotate and scale in place; **Model Origin** uses raw `(0, 0, 0)` for custom door/hinge pivots. |
 | Local / World | Axis orientation. Scale always uses local axes. |
 | Snap: Off / 1/16 block / 1 block | Translation step. When snapping is on, rotation snaps to **15 degrees** and scale to 1/16. |
 | `Esc` during a drag | Cancel: the object returns to where it was before the drag. |
+
+> **Spectator movement is never blocked.** Flashback flies the replay camera with Minecraft's movement keys even when
+> the mouse is not grabbed: `W A S D` (QWERTY) / `Z Q S D` (AZERTY), `Space` (up), `Shift` (down) and `Ctrl` (sprint).
+> The add-on never steals those keys in the open viewport, and while any movement key is held it ignores `Ctrl` and
+> single-letter shortcuts, so holding `Z` + `Ctrl` on AZERTY sprint-flies forward instead of undoing. Release the
+> movement keys, then press `Ctrl+Z` to undo.
 
 > **Automated Self-Test**: Use **glTF > Run Automated Self-Test** on the top menu bar at any time to run an isolated in-game verification suite (writing `gltf_selftest_report.json` inside Flashback's data folder without touching your open replay).
 

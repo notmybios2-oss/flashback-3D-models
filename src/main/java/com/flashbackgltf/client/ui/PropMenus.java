@@ -79,7 +79,10 @@ final class PropMenus {
     void renderGizmoItems() {
         gizmoItem("Translate", "T", EditorUiController.GizmoOp.TRANSLATE);
         gizmoItem("Rotate", "R", EditorUiController.GizmoOp.ROTATE);
-        gizmoItem("Scale", "S", EditorUiController.GizmoOp.SCALE);
+        gizmoItem("Scale", "Alt+S / S", EditorUiController.GizmoOp.SCALE);
+        tooltip("Alt+S works anywhere. Plain S is Scale only while hovering the gizmo, the 3D Object Properties"
+                + " window or the glTF timeline rows: in the open viewport S (and Z/Q/S/D, W/A/S/D, Space, Shift, Ctrl)"
+                + " always flies the Flashback camera.");
         if (ImGui.menuItem(ctl.worldMode() ? "Space: World" : "Space: Local", "", false, true)) {
             ctl.setWorldMode(!ctl.worldMode());
         }

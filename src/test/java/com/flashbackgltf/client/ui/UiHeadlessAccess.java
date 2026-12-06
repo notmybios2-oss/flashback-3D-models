@@ -15,6 +15,21 @@ public final class UiHeadlessAccess {
     private final EditorPanels panels;
     private final GizmoOverlay gizmo;
 
+    /** Publishes a frame snapshot as if hook D had captured it (GLFW routing tests). */
+    public static void setFrameSnapshot(FrameInputSnapshot snap) {
+        GltfEditorUi.setFrameSnapshotForTest(snap);
+    }
+
+    /** The live editor's GLFW key router (held movement keys + shortcut queue). */
+    public static EditorKeyRouter editorKeyRouter() {
+        return GltfEditorUi.keyRouter();
+    }
+
+    /** True when the live editor disabled itself after an exception. */
+    public static boolean editorFailed() {
+        return GltfEditorUi.isFailed();
+    }
+
     public UiHeadlessAccess(EditorUiController ctl) {
         this.ctl = ctl;
         this.panels = new EditorPanels(ctl);

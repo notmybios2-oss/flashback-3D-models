@@ -49,7 +49,8 @@ Minecraft Flashback replays, timeline keyframes, ImGuizmo gizmos, skeletal / rig
    (**This Replay** or **Shared Scene**) and a placement (**Click in Viewport** or **At Camera Front**).
 3. Click the object in the viewport to select it; **right-click** it for the full context menu (Auto-Key, Camera tools,
    Drop to Ground, Copy / Paste Transform, clip picker, keyframes).
-4. Use the gizmo: `T` translate, `R` rotate, `S` scale.
+4. Use the gizmo: `T` translate, `R` rotate, `Alt+S` scale (plain `S` also scales while the mouse is over the gizmo
+   or the **3D Object Properties** window; in the open viewport `S` keeps flying the camera backwards).
 5. Press **+** on its timeline row to add a keyframe at the playhead; expand the row to key `Transform`, `Visibility`
    or bones.
 6. Export as usual: props render from the exact export tick.
@@ -58,10 +59,15 @@ Minecraft Flashback replays, timeline keyframes, ImGuizmo gizmos, skeletal / rig
 |----------|--------|
 | `Ctrl+Z` | Undo |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
-| `T` / `R` / `S` | Translate / Rotate / Scale gizmo (mouse over the viewport) |
+| `T` / `R` / `Alt+S` | Translate / Rotate / Scale gizmo (object selected) |
+| `S` | Scale only over the gizmo / Properties window / glTF timeline rows; otherwise Flashback's fly-backwards |
 | `Ctrl+C` / `Ctrl+V` | Copy / paste selected glTF keyframes on the timeline |
 | `Up` / `Down` | Next / previous keyframe |
 | `Esc` | Cancel the current drag |
+
+Flashback's spectator movement always wins: `W A S D` / `Z Q S D`, `Space`, `Shift` and `Ctrl` (sprint) are never
+taken by the add-on in the open viewport, and while any movement key is held no `Ctrl` or single-letter shortcut
+fires (so AZERTY `Z` + `Ctrl` sprint-flies instead of undoing).
 
 ## Building from source
 

@@ -17,6 +17,7 @@ import com.flashbackgltf.client.ui.EditorKeyRouter.EditorShortcut;
 import com.flashbackgltf.client.ui.EditorKeyRouter.KeyContext;
 import com.flashbackgltf.client.ui.EditorKeyRouter.KeyPress;
 import com.flashbackgltf.client.ui.EditorUiController;
+import com.flashbackgltf.client.ui.FrameInputSnapshot;
 import com.flashbackgltf.client.ui.EditorUiController.GizmoOp;
 import com.flashbackgltf.client.ui.EditorUiController.PivotMode;
 import com.flashbackgltf.client.ui.FlashbackUndoTracker;
@@ -56,7 +57,6 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 import java.util.zip.ZipFile;
 import org.joml.Matrix4d;
 import org.joml.Matrix4f;
@@ -75,7 +75,8 @@ import org.junit.jupiter.api.io.TempDir;
  * {@link EditorUiController} with synthetic GLBs (and the real {@code sony-camera-psx-lowpoly.zip} when
  * {@code test_models/} is present), plus real native Dear ImGui / ImGuizmo frames rendered headless on
  * the CPU ({@link HeadlessImGuiBootstrap}). Every feature writes one line to
- * {@code build/reports/feature-pass-matrix.txt}.
+ * {@code build/reports/feature-pass-matrix.txt} (contract 1; contract 2 lives in
+ * {@link FlashbackNonInterferenceTest}).
  */
 class FeaturePassMatrixTest {
 
@@ -87,50 +88,13 @@ class FeaturePassMatrixTest {
     static final String SONY_ZIP = "sony-camera-psx-lowpoly.zip";
     static final double EPS = 1e-4;
 
-    /** id -> {name, status, detail}; written in id order after the class. */
-    private static final Map<String, String[]> RESULTS = new TreeMap<>();
-
-    @FunctionalInterface
-    interface Body {
-        String run() throws Exception;
-    }
-
-    static void feature(String id, String name, Body body) throws Exception {
-        try {
-            String detail = body.run();
-            synchronized (RESULTS) {
-                RESULTS.put(id, new String[] {name, "PASS", detail == null ? "" : detail});
-            }
-        } catch (org.opentest4j.TestAbortedException e) {
-            synchronized (RESULTS) {
-                RESULTS.put(id, new String[] {name, "SKIP", String.valueOf(e.getMessage())});
-            }
-            throw e;
-        } catch (Exception | AssertionError e) {
-            synchronized (RESULTS) {
-                RESULTS.put(id, new String[] {name, "FAIL", e.getClass().getSimpleName() + ": " + e.getMessage()});
-            }
-            throw e;
-        }
+    static void feature(String id, String name, PassMatrix.Body body) throws Exception {
+        PassMatrix.record(id, name, body);
     }
 
     @AfterAll
     static void writeReport() throws IOException {
-        Path root = Path.of(System.getProperty("flashbackgltf.repoRoot", "."));
-        Path file = root.resolve("build/reports/feature-pass-matrix.txt");
-        Files.createDirectories(file.getParent());
-        StringBuilder sb = new StringBuilder();
-        long pass = RESULTS.values().stream().filter(r -> r[1].equals("PASS")).count();
-        sb.append("Flashback-glTF feature PASS matrix (FeaturePassMatrixTest)\n");
-        sb.append("real test_models: ").append(AssetTestSupport.hasTestModel(SONY_ZIP) ? "present" : "absent (synthetic only)")
-                .append("\n\n");
-        sb.append(String.format("%-4s %-6s %-58s %s%n", "ID", "RESULT", "FEATURE", "DETAIL"));
-        for (Map.Entry<String, String[]> e : RESULTS.entrySet()) {
-            String[] r = e.getValue();
-            sb.append(String.format("%-4s %-6s %-58s %s%n", e.getKey(), r[1], r[0], r[2].replace('\n', ' ')));
-        }
-        sb.append("\nSUMMARY: ").append(pass).append('/').append(RESULTS.size()).append(" PASS\n");
-        Files.writeString(file, sb.toString(), StandardCharsets.UTF_8);
+        PassMatrix.write();
     }
 
     // ------------------------------------------------------------------ fixture
@@ -456,35 +420,40 @@ class FeaturePassMatrixTest {
     // ------------------------------------------------------------------ F05 shortcuts
 
     static KeyContext ctx(boolean moving, boolean typing, boolean popup) {
-        return new KeyContext(true, typing, popup, moving, true, true, true, 'G');
+        return new KeyContext(new FrameInputSnapshot(true, typing, popup, true, false, true, true), moving, false, 'G');
+    }
+
+    /** Pure classification of a fresh press with nothing held (isMovementKey as given). */
+    static EditorShortcut cls(KeyContext c, int key, String name, boolean movement, boolean shift, boolean ctrl, boolean alt) {
+        return EditorKeyRouter.classify(c, key, name, movement, false, shift, ctrl, alt);
     }
 
     @Test
     void f05QwertyAzertyShortcutRouting() throws Exception {
-        feature("F05", "QWERTY + AZERTY shortcuts (Ctrl+Z/Y/Shift+Z/C/V, T/R/S)", () -> {
+        feature("F05", "QWERTY + AZERTY shortcuts (Ctrl+Z/Y/Shift+Z/C/V, T/R/Alt+S)", () -> {
             KeyContext edit = ctx(false, false, false);
-            // intercepted (shouldPassToMinecraft -> false) while editing
-            assertEquals(EditorShortcut.UNDO, EditorKeyRouter.classify(edit, 90, "z", false, true, false), "QWERTY Ctrl+Z");
-            assertEquals(EditorShortcut.UNDO, EditorKeyRouter.classify(edit, 87, "z", false, true, false), "AZERTY Ctrl+Z");
-            assertEquals(EditorShortcut.REDO, EditorKeyRouter.classify(edit, 89, "y", false, true, false), "Ctrl+Y");
-            assertEquals(EditorShortcut.REDO, EditorKeyRouter.classify(edit, 87, "z", true, true, false), "AZERTY Ctrl+Shift+Z");
-            assertEquals(EditorShortcut.COPY, EditorKeyRouter.classify(edit, 67, "c", false, true, false), "Ctrl+C");
-            assertEquals(EditorShortcut.PASTE, EditorKeyRouter.classify(edit, 86, "v", false, true, false), "Ctrl+V");
-            assertEquals(EditorShortcut.GIZMO_TRANSLATE, EditorKeyRouter.classify(edit, 84, "t", false, false, false));
-            assertEquals(EditorShortcut.GIZMO_ROTATE, EditorKeyRouter.classify(edit, 82, "r", false, false, false));
-            assertEquals(EditorShortcut.GIZMO_SCALE, EditorKeyRouter.classify(edit, 83, "s", false, false, false));
-            assertEquals(EditorShortcut.TOGGLE_INSPECTOR, EditorKeyRouter.classify(edit, 71, "g", true, true, false));
-            // pass through while flying (ZQSD / WASD) or typing
+            // intercepted (shouldPassToMinecraft -> false) while editing; AZERTY Z = GLFW 87 = keyUp
+            assertEquals(EditorShortcut.UNDO, cls(edit, 90, "z", false, false, true, false), "QWERTY Ctrl+Z");
+            assertEquals(EditorShortcut.UNDO, cls(edit, 87, "z", true, false, true, false), "AZERTY Ctrl+Z");
+            assertEquals(EditorShortcut.REDO, cls(edit, 89, "y", false, false, true, false), "Ctrl+Y");
+            assertEquals(EditorShortcut.REDO, cls(edit, 87, "z", true, true, true, false), "AZERTY Ctrl+Shift+Z");
+            assertEquals(EditorShortcut.COPY, cls(edit, 67, "c", false, false, true, false), "Ctrl+C");
+            assertEquals(EditorShortcut.PASTE, cls(edit, 86, "v", false, false, true, false), "Ctrl+V");
+            assertEquals(EditorShortcut.GIZMO_TRANSLATE, cls(edit, 84, "t", false, false, false, false));
+            assertEquals(EditorShortcut.GIZMO_ROTATE, cls(edit, 82, "r", false, false, false, false));
+            assertEquals(EditorShortcut.GIZMO_SCALE, cls(edit, 83, "s", true, false, false, true), "Alt+S");
+            assertEquals(EditorShortcut.TOGGLE_INSPECTOR, cls(edit, 71, "g", false, true, true, false));
+            // pass through while flying (mouse grabbed) or typing
             for (KeyContext c : List.of(ctx(true, false, false), ctx(false, true, false))) {
                 for (int[] k : new int[][] {{87, 'z'}, {83, 's'}, {65, 'q'}, {68, 'd'}, {84, 't'}, {82, 'r'}}) {
-                    assertNull(EditorKeyRouter.classify(c, k[0], String.valueOf((char) k[1]), false, false, false));
+                    assertNull(cls(c, k[0], String.valueOf((char) k[1]), false, false, false, false));
                 }
-                assertNull(EditorKeyRouter.classify(c, 87, "z", false, true, false), "Ctrl+Z while flying / typing");
+                assertNull(cls(c, 87, "z", true, false, true, false), "Ctrl+Z while flying / typing");
             }
-            assertNull(EditorKeyRouter.classify(ctx(false, false, true), 84, "t", false, false, false), "popup open");
-            assertEquals(EditorShortcut.REDO, EditorKeyRouter.classify(ctx(false, false, true), 87, "z", true, true, false));
-            assertNull(EditorKeyRouter.classify(new KeyContext(true, false, false, false, false, false, false, 'G'),
-                    84, "t", false, false, false), "T without a selection stays Minecraft's");
+            assertNull(cls(ctx(false, false, true), 84, "t", false, false, false, false), "popup open");
+            assertEquals(EditorShortcut.REDO, cls(ctx(false, false, true), 87, "z", true, true, true, false));
+            assertNull(cls(KeyContext.of(new FrameInputSnapshot(true, false, false, false, false, false, false), false, 'G'),
+                    84, "t", false, false, false, false), "T without a selection stays Minecraft's");
             assertTrue(EditorKeyRouter.layoutRemapped(87, "z"));
             assertFalse(EditorKeyRouter.layoutRemapped(90, "z"));
             assertTrue(EditorKeyRouter.ctrlOrCmd(EditorKeyRouter.MOD_SUPER, true));
@@ -505,17 +474,20 @@ class FeaturePassMatrixTest {
                 @Override public void gizmo(GizmoOp op) { ui.setGizmoOp(op); }
                 @Override public void toggleInspector() { }
             };
-            KeyContext live = new KeyContext(true, false, false, false, ui.selectedId() != null, false, false, 'G');
+            KeyContext live = KeyContext.of(new FrameInputSnapshot(true, false, false, ui.selectedId() != null, false, false,
+                    false), false, 'G');
             List<GizmoOp> seen = new ArrayList<>();
             for (String k : List.of("r", "s", "t")) {
-                router.onPress(live, k.toUpperCase().charAt(0), k, false, false, false);
+                boolean alt = k.equals("s"); // S is keyDown: Alt+S in the open viewport
+                router.onPress(live, k.toUpperCase().charAt(0), k, k.equals("s"), false, false, alt);
+                router.onKeyEvent(live, k.toUpperCase().charAt(0), k, EditorKeyRouter.RELEASE, k.equals("s"), false, false, alt);
                 router.drain(1, h);
                 seen.add(ui.gizmoOp());
             }
             assertEquals(List.of(GizmoOp.ROTATE, GizmoOp.SCALE, GizmoOp.TRANSLATE), seen);
 
             // QWERTY Ctrl+Z: Flashback's keybind path handles it (frame 10) -> queue skips it
-            router.onPress(live, 90, "z", false, true, false);
+            router.onPress(live, 90, "z", false, false, true, false);
             router.markHistoryHandled(10);
             ui.undo(); // native path: removes prop b
             router.drain(10, h);
@@ -523,13 +495,14 @@ class FeaturePassMatrixTest {
             assertEquals(0, undos[0], "QWERTY undo ran once (native path only)");
             assertNull(scene.findProp(b));
             // AZERTY Ctrl+Z (key 87 "z"): only the queue sees it -> exactly one undo
-            router.onPress(live, 87, "z", false, true, false);
+            router.onPress(live, 87, "z", true, false, true, false);
+            router.onKeyEvent(live, 87, "z", EditorKeyRouter.RELEASE, true, false, true, false);
             router.drain(11, h);
             router.drain(11, h);
             assertEquals(1, undos[0], "AZERTY undo ran exactly once");
             assertNull(scene.findProp(a));
             // AZERTY Ctrl+Shift+Z -> one redo
-            router.onPress(live, 87, "z", true, true, false);
+            router.onPress(live, 87, "z", true, true, true, false);
             router.drain(12, h);
             assertEquals(1, redos[0]);
             assertNotNull(scene.findProp(a));
@@ -542,7 +515,9 @@ class FeaturePassMatrixTest {
                 router.offer(new KeyPress(EditorShortcut.GIZMO_SCALE, false));
             }
             assertEquals(EditorKeyRouter.MAX_QUEUE, router.queued());
-            return "10 intercept routes, 13 pass-through routes, T/R/S drained, undo/redo exactly once per press";
+            router.onKeyEvent(live, 87, "z", EditorKeyRouter.RELEASE, true, true, true, false);
+            assertFalse(router.hasHeldMovementKey(), "every movement key released");
+            return "10 intercept routes, 13 pass-through routes, T/R/Alt+S drained, undo/redo exactly once per press";
         });
     }
 

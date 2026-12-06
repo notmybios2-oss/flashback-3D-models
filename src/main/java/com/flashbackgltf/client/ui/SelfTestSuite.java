@@ -244,18 +244,18 @@ public final class SelfTestSuite {
             require(c.distance(want) <= 1e-3, "center " + c + " != " + want);
             return (liveCamera != null ? "live camera, " : "synthetic camera, ") + "center " + c;
         }));
-        out.add(check("S10", "Shortcut routing QWERTY + AZERTY (Ctrl+Z, T / R / S)", () -> {
-            KeyContext ctx = new KeyContext(true, false, false, false, true, false, false, 'G');
-            require(EditorKeyRouter.classify(ctx, 90, "z", false, true, false) == EditorShortcut.UNDO, "QWERTY Ctrl+Z");
-            require(EditorKeyRouter.classify(ctx, 87, "z", false, true, false) == EditorShortcut.UNDO, "AZERTY Ctrl+Z");
-            require(EditorKeyRouter.classify(ctx, 87, "z", true, true, false) == EditorShortcut.REDO, "AZERTY Ctrl+Shift+Z");
-            require(EditorKeyRouter.classify(ctx, 84, "t", false, false, false) == EditorShortcut.GIZMO_TRANSLATE, "T");
-            require(EditorKeyRouter.classify(ctx, 82, "r", false, false, false) == EditorShortcut.GIZMO_ROTATE, "R");
-            require(EditorKeyRouter.classify(ctx, 83, "s", false, false, false) == EditorShortcut.GIZMO_SCALE, "S");
-            KeyContext flying = new KeyContext(true, false, false, true, true, false, false, 'G');
-            require(EditorKeyRouter.classify(flying, 83, "s", false, false, false) == null, "S while flying");
-            KeyContext typing = new KeyContext(true, true, false, false, true, false, false, 'G');
-            require(EditorKeyRouter.classify(typing, 84, "t", false, false, false) == null, "T while typing");
+        out.add(check("S10", "Shortcut routing QWERTY + AZERTY (Ctrl+Z, T / R / Alt+S)", () -> {
+            KeyContext ctx = KeyContext.of(new FrameInputSnapshot(true, false, false, true, false, false, false), false, 'G');
+            require(EditorKeyRouter.classify(ctx, 90, "z", false, false, false, true, false) == EditorShortcut.UNDO, "QWERTY Ctrl+Z");
+            require(EditorKeyRouter.classify(ctx, 87, "z", true, false, false, true, false) == EditorShortcut.UNDO, "AZERTY Ctrl+Z");
+            require(EditorKeyRouter.classify(ctx, 87, "z", true, false, true, true, false) == EditorShortcut.REDO, "AZERTY Ctrl+Shift+Z");
+            require(EditorKeyRouter.classify(ctx, 84, "t", false, false, false, false, false) == EditorShortcut.GIZMO_TRANSLATE, "T");
+            require(EditorKeyRouter.classify(ctx, 82, "r", false, false, false, false, false) == EditorShortcut.GIZMO_ROTATE, "R");
+            require(EditorKeyRouter.classify(ctx, 83, "s", true, false, false, false, true) == EditorShortcut.GIZMO_SCALE, "Alt+S");
+            KeyContext flying = KeyContext.of(ctx.snapshot(), true, 'G');
+            require(EditorKeyRouter.classify(flying, 84, "t", false, false, false, false, false) == null, "T while flying");
+            KeyContext typing = KeyContext.of(new FrameInputSnapshot(true, true, false, true, false, false, false), false, 'G');
+            require(EditorKeyRouter.classify(typing, 84, "t", false, false, false, false, false) == null, "T while typing");
             return "8/8 routes";
         }));
         out.add(check("S11", "Sidecar save + reload in an isolated sandbox", () -> {
@@ -270,6 +270,39 @@ public final class SelfTestSuite {
             require(back.props.size() == 1, "prop count " + back.props.size());
             require(back.props.get(0).position.distance(pos) < 1e-9, "position round trip");
             return store.replayPath(s.replayUuid).getFileName().toString();
+        }));
+        out.add(check("S12", "Flashback spectator movement never intercepted (ZQSD/WASD, sprint-fly)", () -> {
+            KeyContext ctx = KeyContext.of(new FrameInputSnapshot(true, false, false, true, false, false, false), false, 'G');
+            // QWERTY W A S D and AZERTY Z Q S D (GLFW keys W=87 A=65 S=83 D=68), Space, LeftShift, LeftCtrl
+            int[] keys = {87, 65, 83, 68, 32, 340, 341};
+            String[][] names = {{"w", "a", "s", "d", null, null, null}, {"z", "q", "s", "d", null, null, null}};
+            int routes = 0;
+            for (String[] layout : names) {
+                for (int i = 0; i < keys.length; i++) {
+                    require(EditorKeyRouter.classify(ctx, keys[i], layout[i], true, false, false, false, false) == null,
+                            "movement key " + keys[i] + " (" + layout[i] + ") passes to Flashback");
+                    routes++;
+                }
+            }
+            KeyContext overGizmo = KeyContext.of(new FrameInputSnapshot(true, false, false, true, true, false, false), false, 'G');
+            require(EditorKeyRouter.classify(overGizmo, 83, "s", true, false, false, false, false) == EditorShortcut.GIZMO_SCALE,
+                    "plain S over the gizmo = Scale");
+            // AZERTY sprint-fly: hold Z (forward), then LeftCtrl, then Z repeats with Ctrl: never an undo
+            EditorKeyRouter r = new EditorKeyRouter();
+            r.onKeyEvent(ctx, 87, "z", EditorKeyRouter.PRESS, true, false, false, false);
+            r.onKeyEvent(ctx, 341, null, EditorKeyRouter.PRESS, true, false, true, false);
+            require(r.onKeyEvent(ctx, 87, "z", EditorKeyRouter.REPEAT, true, false, true, false) == null, "Z repeat + Ctrl");
+            r.onKeyEvent(ctx, 68, "d", EditorKeyRouter.PRESS, true, false, true, false);
+            require(r.onKeyEvent(ctx, 87, "z", EditorKeyRouter.RELEASE, true, false, true, false) == null, "release");
+            require(r.onKeyEvent(ctx, 87, "z", EditorKeyRouter.PRESS, true, false, true, false) == null,
+                    "Ctrl+Z while D is held");
+            require(r.queued() == 0, "nothing queued while flying");
+            r.onKeyEvent(ctx, 87, "z", EditorKeyRouter.RELEASE, true, false, true, false);
+            r.onKeyEvent(ctx, 68, "d", EditorKeyRouter.RELEASE, true, false, true, false);
+            require(!r.hasHeldMovementKey(), "all movement keys released");
+            require(r.onKeyEvent(ctx, 87, "z", EditorKeyRouter.PRESS, true, false, true, false) == EditorShortcut.UNDO,
+                    "Ctrl+Z after landing");
+            return routes + " movement routes pass through, sprint-fly safe, undo after release";
         }));
         return new Report(Collections.unmodifiableList(out));
     }

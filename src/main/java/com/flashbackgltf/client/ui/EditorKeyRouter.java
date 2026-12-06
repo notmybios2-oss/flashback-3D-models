@@ -2,18 +2,31 @@ package com.flashbackgltf.client.ui;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
+import java.util.function.IntPredicate;
 
 /**
  * Layout-aware editor shortcut routing (pure Java, no GLFW / ImGui / Minecraft types).
  *
  * <p><b>Why.</b> Flashback's {@code CustomImGuiImplGlfw.keyCallback} hands every key either to Minecraft
- * or to ImGui ({@code shouldPassToMinecraft}): T (chat), S (walk back) and R (Iris "Reload Shaders")
- * never reach ImGui, and on AZERTY physical Ctrl+Z arrives as {@code GLFW_KEY_W} (87, key name "z"),
- * which neither Flashback's {@code Keybinds.UNDO} (hard-wired to 90) nor {@code ImGuiKey.Z} match.
- * {@code MixinCustomImGuiImplGlfw} asks {@link #classify} whether a GLFW key is an editor shortcut
- * (then it is not passed to Minecraft) and queues presses here; {@code GltfEditorUi} drains the queue
- * once per frame.
+ * or to ImGui ({@code shouldPassToMinecraft}): T (chat) and R (Iris "Reload Shaders") never reach ImGui,
+ * and on AZERTY physical Ctrl+Z arrives as {@code GLFW_KEY_W} (87, key name "z"), which neither
+ * Flashback's {@code Keybinds.UNDO} (hard-wired to 90) nor {@code ImGuiKey.Z} match.
+ * {@code MixinCustomImGuiImplGlfw} reports every key event here ({@link #onKeyEvent}); the decision tells
+ * Flashback whether the key is an editor shortcut (then it is not passed to Minecraft), and presses are
+ * queued; {@code GltfEditorUi} drains the queue once per frame.
+ *
+ * <p><b>GLFW time.</b> Key events arrive from {@code glfwPollEvents()} outside the ImGui frame
+ * ({@code GImGui == NULL}), so classification reads only a {@link FrameInputSnapshot} captured during the
+ * previous frame plus pure-Java state: never an ImGui call.
+ *
+ * <p><b>Spectator movement always wins.</b> Flashback flies the replay camera with Minecraft's
+ * {@code keyUp / keyDown / keyLeft / keyRight / keyJump / keyShift / keySprint} even when the mouse is not
+ * grabbed. A key bound to one of those ({@code isMovementKey}) is never stolen in the open viewport:
+ * plain S is Scale only while the gizmo / properties window / glTF timeline rows capture the mouse, and
+ * Alt+T / Alt+R / Alt+S work everywhere. While a (non-modifier) movement key is held, no Ctrl or
+ * single-letter shortcut fires at all, so AZERTY Z + LeftCtrl sprint-flies instead of undoing.
  *
  * <p><b>Letters</b> come from {@code glfwGetKeyName} (the layout's character) when it is a single
  * A-Z letter, else from the US-position GLFW key code; so Ctrl+Z means "the key labelled Z" on QWERTY,
@@ -37,25 +50,41 @@ public final class EditorKeyRouter {
     public static final int MOD_CONTROL = 2;
     public static final int MOD_ALT = 4;
     public static final int MOD_SUPER = 8;
+    /** GLFW key actions. */
+    public static final int RELEASE = 0;
+    public static final int PRESS = 1;
+    public static final int REPEAT = 2;
+    /** {@code GLFW_KEY_LEFT_SHIFT .. GLFW_KEY_RIGHT_SUPER}: reported through mods, never "held movement". */
+    public static final int FIRST_MODIFIER_KEY = 340;
+    public static final int LAST_MODIFIER_KEY = 347;
+    /** {@code GLFW_KEY_LAST}. */
+    public static final int LAST_KEY = 348;
     /** Bounded queue: a stuck frame never accumulates key presses without limit. */
     public static final int MAX_QUEUE = 32;
     /** No frame handled yet. */
     public static final int NO_FRAME = Integer.MIN_VALUE;
 
     /**
-     * Editor state for one classification.
+     * Everything one classification needs.
      *
-     * @param editorActive   replay open, editor visible, no Minecraft screen, not editing a keybind
-     * @param wantTextInput  ImGui text field focused (never steal letters while typing)
-     * @param anyPopupOpen   any ImGui popup / modal open (only Ctrl+Shift shortcuts pass)
-     * @param movingCamera   Flashback flies the camera (mouse grabbed): WASD / ZQSD stay Minecraft's
-     * @param propSelected   a glTF prop is selected (T / R / S)
-     * @param keysSelected   glTF timeline keyframes are selected (Ctrl+C)
-     * @param keyClipboard   the glTF keyframe clipboard is the active one (Ctrl+V)
+     * @param snapshot       editor state captured during the last ImGui frame
+     * @param movingCamera   Flashback flies the camera (mouse grabbed): every key stays Minecraft's
+     * @param liveAnyPopup   {@code ReplayUI.hasAnyPopupOpen} (plain static field, read at GLFW time)
      * @param hotkeyLetter   inspector toggle letter (Ctrl+Shift+letter)
      */
-    public record KeyContext(boolean editorActive, boolean wantTextInput, boolean anyPopupOpen, boolean movingCamera,
-            boolean propSelected, boolean keysSelected, boolean keyClipboard, char hotkeyLetter) {
+    public record KeyContext(FrameInputSnapshot snapshot, boolean movingCamera, boolean liveAnyPopup, char hotkeyLetter) {
+
+        public KeyContext {
+            snapshot = snapshot == null ? FrameInputSnapshot.INACTIVE : snapshot;
+        }
+
+        public static KeyContext of(FrameInputSnapshot snapshot, boolean movingCamera, char hotkeyLetter) {
+            return new KeyContext(snapshot, movingCamera, false, hotkeyLetter);
+        }
+
+        boolean anyPopupOpen() {
+            return liveAnyPopup || snapshot.anyPopupOpen();
+        }
     }
 
     /** One queued press: the shortcut and whether the layout moved its letter off the GLFW key code. */
@@ -79,12 +108,22 @@ public final class EditorKeyRouter {
 
     private final ArrayDeque<KeyPress> queue = new ArrayDeque<>();
     private int historyFrame = NO_FRAME;
+    /** Non-modifier movement keys currently held down (GLFW key codes). */
+    private final BitSet heldMovement = new BitSet(LAST_KEY + 1);
+    /** Decision of the key event in flight (keyCallback head), reused by shouldPassToMinecraft. */
+    private int inFlightKey = Integer.MIN_VALUE;
+    private EditorShortcut inFlightDecision;
 
     // ------------------------------------------------------------------ pure classification
 
     /** True when Ctrl (or Cmd on macOS) is held. */
     public static boolean ctrlOrCmd(int mods, boolean apple) {
         return (mods & MOD_CONTROL) != 0 || (apple && (mods & MOD_SUPER) != 0);
+    }
+
+    /** True for Shift / Ctrl / Alt / Super keys (left and right). */
+    public static boolean isModifierKey(int glfwKey) {
+        return glfwKey >= FIRST_MODIFIER_KEY && glfwKey <= LAST_MODIFIER_KEY;
     }
 
     /**
@@ -107,10 +146,28 @@ public final class EditorKeyRouter {
         return letter != 0 && letter != glfwKey;
     }
 
-    /** The editor shortcut of a key press, or null when the key belongs to Flashback / Minecraft. */
-    public static EditorShortcut classify(KeyContext ctx, int glfwKey, String glfwKeyName, boolean shift,
-            boolean ctrlOrCmd, boolean alt) {
-        if (ctx == null || !ctx.editorActive() || ctx.wantTextInput() || ctx.movingCamera()) {
+    private static EditorShortcut gizmoLetter(char letter) {
+        return switch (letter) {
+            case 'T' -> EditorShortcut.GIZMO_TRANSLATE;
+            case 'R' -> EditorShortcut.GIZMO_ROTATE;
+            case 'S' -> EditorShortcut.GIZMO_SCALE;
+            default -> null;
+        };
+    }
+
+    /**
+     * The editor shortcut of a key press, or null when the key belongs to Flashback / Minecraft.
+     *
+     * @param isMovementKey  the key matches one of Minecraft's movement / jump / sneak / sprint bindings
+     * @param heldMovement   another movement key is currently held (the player is flying)
+     */
+    public static EditorShortcut classify(KeyContext ctx, int glfwKey, String glfwKeyName, boolean isMovementKey,
+            boolean heldMovement, boolean shift, boolean ctrlOrCmd, boolean alt) {
+        if (ctx == null) {
+            return null;
+        }
+        FrameInputSnapshot snap = ctx.snapshot();
+        if (!snap.editorActive() || snap.wantTextInput() || ctx.movingCamera()) {
             return null;
         }
         char letter = layoutLetter(glfwKey, glfwKeyName);
@@ -118,6 +175,9 @@ public final class EditorKeyRouter {
             return null;
         }
         if (ctrlOrCmd && shift && !alt) {
+            if (heldMovement) {
+                return null; // sprint / sneak while flying, never a redo
+            }
             if (letter == 'Z') {
                 return EditorShortcut.REDO;
             }
@@ -126,25 +186,32 @@ public final class EditorKeyRouter {
             }
             return null;
         }
-        if (ctx.anyPopupOpen() || alt) {
+        if (ctx.anyPopupOpen()) {
             return null;
         }
-        if (ctrlOrCmd && !shift) {
+        if (ctrlOrCmd && !shift && !alt) {
+            if (heldMovement) {
+                return null; // AZERTY Z + LeftCtrl = sprint-fly forward
+            }
             return switch (letter) {
                 case 'Z' -> EditorShortcut.UNDO;
                 case 'Y' -> EditorShortcut.REDO;
-                case 'C' -> ctx.keysSelected() ? EditorShortcut.COPY : null;
-                case 'V' -> ctx.keyClipboard() ? EditorShortcut.PASTE : null;
+                case 'C' -> snap.hasSelectedKeys() ? EditorShortcut.COPY : null;
+                case 'V' -> snap.hasClipboardKeys() ? EditorShortcut.PASTE : null;
                 default -> null;
             };
         }
-        if (!ctrlOrCmd && !shift && ctx.propSelected()) {
-            return switch (letter) {
-                case 'T' -> EditorShortcut.GIZMO_TRANSLATE;
-                case 'R' -> EditorShortcut.GIZMO_ROTATE;
-                case 'S' -> EditorShortcut.GIZMO_SCALE;
-                default -> null;
-            };
+        if (alt && !ctrlOrCmd && !shift) {
+            return snap.propSelected() ? gizmoLetter(letter) : null;
+        }
+        if (!ctrlOrCmd && !shift && !alt && snap.propSelected()) {
+            if (heldMovement) {
+                return null;
+            }
+            if (isMovementKey && !snap.gizmoOrPanelCapture()) {
+                return null; // ZQSD / WASD / Space always fly the Flashback camera in the open viewport
+            }
+            return gizmoLetter(letter);
         }
         return null;
     }
@@ -167,20 +234,88 @@ public final class EditorKeyRouter {
         return switch (op) {
             case TRANSLATE -> "Gizmo: Translate (T)";
             case ROTATE -> "Gizmo: Rotate (R)";
-            case SCALE -> "Gizmo: Scale (S)";
+            case SCALE -> "Gizmo: Scale (Alt+S / S)";
         };
     }
 
     // ------------------------------------------------------------------ queue
 
-    /** Classifies a GLFW press and queues it; returns the shortcut (null = not an editor key). */
-    public synchronized EditorShortcut onPress(KeyContext ctx, int glfwKey, String glfwKeyName, boolean shift,
-            boolean ctrlOrCmd, boolean alt) {
-        EditorShortcut s = classify(ctx, glfwKey, glfwKeyName, shift, ctrlOrCmd, alt);
-        if (s != null) {
-            offer(new KeyPress(s, layoutRemapped(glfwKey, glfwKeyName)));
+    /**
+     * One GLFW key event ({@code keyCallback} head, any action). Classifies PRESS / REPEAT against the
+     * held-movement state <i>before</i> this event, remembers the decision for
+     * {@link #interceptDecision}, queues PRESS shortcuts, then updates the held-movement set. RELEASE is
+     * never classified (and Flashback never blocks it). Returns the decision (null = not an editor key).
+     */
+    public synchronized EditorShortcut onKeyEvent(KeyContext ctx, int glfwKey, String glfwKeyName, int action,
+            boolean isMovementKey, boolean shift, boolean ctrlOrCmd, boolean alt) {
+        EditorShortcut s = null;
+        if (action == PRESS || action == REPEAT) {
+            s = classify(ctx, glfwKey, glfwKeyName, isMovementKey, hasHeldMovementKey(), shift, ctrlOrCmd, alt);
+            if (s != null && action == PRESS) {
+                offer(new KeyPress(s, layoutRemapped(glfwKey, glfwKeyName)));
+            }
         }
+        inFlightKey = action == RELEASE ? Integer.MIN_VALUE : glfwKey;
+        inFlightDecision = s;
+        trackHeld(glfwKey, action, isMovementKey);
         return s;
+    }
+
+    /** Convenience for a PRESS event ({@link #onKeyEvent} with {@link #PRESS}). */
+    public EditorShortcut onPress(KeyContext ctx, int glfwKey, String glfwKeyName, boolean isMovementKey,
+            boolean shift, boolean ctrlOrCmd, boolean alt) {
+        return onKeyEvent(ctx, glfwKey, glfwKeyName, PRESS, isMovementKey, shift, ctrlOrCmd, alt);
+    }
+
+    /**
+     * {@code shouldPassToMinecraft} head: the decision of the event in flight when it is this key (one-shot),
+     * else a fresh classification that ignores this key's own held state.
+     */
+    public synchronized EditorShortcut interceptDecision(KeyContext ctx, int glfwKey, String glfwKeyName,
+            boolean isMovementKey, boolean shift, boolean ctrlOrCmd, boolean alt) {
+        if (inFlightKey == glfwKey) {
+            inFlightKey = Integer.MIN_VALUE;
+            return inFlightDecision;
+        }
+        return classify(ctx, glfwKey, glfwKeyName, isMovementKey, hasHeldMovementKeyOtherThan(glfwKey), shift,
+                ctrlOrCmd, alt);
+    }
+
+    private void trackHeld(int glfwKey, int action, boolean isMovementKey) {
+        if (glfwKey < 0 || glfwKey > LAST_KEY) {
+            return;
+        }
+        if (action == RELEASE) {
+            heldMovement.clear(glfwKey);
+        } else if (isMovementKey && !isModifierKey(glfwKey)) {
+            heldMovement.set(glfwKey);
+        }
+    }
+
+    /** True while any non-modifier movement key (W / A / S / D, Z / Q / S / D, Space, ...) is held. */
+    public synchronized boolean hasHeldMovementKey() {
+        return !heldMovement.isEmpty();
+    }
+
+    synchronized boolean hasHeldMovementKeyOtherThan(int glfwKey) {
+        int n = heldMovement.cardinality();
+        return glfwKey >= 0 && glfwKey <= LAST_KEY && heldMovement.get(glfwKey) ? n > 1 : n > 0;
+    }
+
+    /** Forgets every held key (focus loss, replay switch / close). */
+    public synchronized void clearHeld() {
+        heldMovement.clear();
+        inFlightKey = Integer.MIN_VALUE;
+        inFlightDecision = null;
+    }
+
+    /** Drops held keys that are no longer physically down (lost RELEASE events on focus loss / grab change). */
+    public synchronized void retainHeld(IntPredicate stillDown) {
+        for (int k = heldMovement.nextSetBit(0); k >= 0; k = heldMovement.nextSetBit(k + 1)) {
+            if (!stillDown.test(k)) {
+                heldMovement.clear(k);
+            }
+        }
     }
 
     /** Queues a press (oldest dropped beyond {@link #MAX_QUEUE}). */

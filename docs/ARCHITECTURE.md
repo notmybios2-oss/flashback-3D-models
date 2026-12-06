@@ -127,9 +127,23 @@ All optional (`require = 0`), `try/catch` wrapped, verified by `MixinBytecodeTar
   (D) after `TimelineWindow.render`: windows, popups, hotkeys.
 - `MixinTimelineWindow`: row height, headers, keyframes, drag / box select, popups, `Add Element > 3D Object`.
 - `MixinEditorScene` (+ `EditorSceneAccessor`, `EditorSceneHistoryAccessor`): undo arbitration with Flashback.
-- `MixinCustomImGuiImplGlfw`: intercepts `shouldPassToMinecraft` and `keyCallback` so editor shortcuts (`T`/`R`/`S`,
-  `Ctrl+Z`/`Y`/`Shift+Z`, `Ctrl+C`/`V`) work across QWERTY and AZERTY layouts without triggering Minecraft chat, walk,
-  or Iris shader reload when the camera is not being flown.
+- `MixinCustomImGuiImplGlfw`: intercepts `shouldPassToMinecraft` and `keyCallback` so editor shortcuts (`T`/`R`/`Alt+S`,
+  `Ctrl+Z`/`Y`/`Shift+Z`, `Ctrl+C`/`V`) work across QWERTY and AZERTY layouts without triggering Minecraft chat or Iris
+  shader reload. **Hard rule:** both hooks run inside `GLFW.glfwPollEvents()`, outside `drawOverlayInternal()`, where
+  `GImGui == NULL`; any `ImGui.*` / `ImGuizmo.*` call there is a native assertion that kills the game. They read only
+  the pure-Java `FrameInputSnapshot` (captured by `GltfEditorUi` at the end of hook D, reset to `INACTIVE` in hook A /
+  D whenever the editor is not active) plus plain field reads (`ReplayUI.isActive / isMovingCamera / hasAnyPopupOpen`).
+  Keys matching Minecraft's `keyUp/Down/Left/Right/Jump/Shift/Sprint` (`KeyMapping.matches(new KeyEvent(...))`, as
+  Flashback does) are movement keys: never taken in the open viewport, and `EditorKeyRouter` tracks held movement keys
+  (reconciled with `glfwGetKey` each frame) so no `Ctrl` / single-letter shortcut fires mid-flight.
+  `FlashbackNonInterferenceTest` (N01) walks the bytecode reachable from these entry points (0 `imgui/*` refs) and
+  replays ~12k key events under a real null ImGui context with a throwing `ImAssertCallback`.
+
+### Test contracts (`build/reports/feature-pass-matrix.txt`)
+- **Contract 1, add-on features (F01..F22)**: `FeaturePassMatrixTest`.
+- **Contract 2, Flashback non-interference (N01..N10)**: `FlashbackNonInterferenceTest`: null-context GLFW torture,
+  WASD / ZQSD / Space / Shift / Ctrl pass-through, AZERTY sprint-fly vs `Ctrl+Z`, gizmo-key coexistence, playback keys,
+  viewport clicks, native undo / redo, `editor_states/` purity, export / F1 / outside-replay, in-game self-test.
 
 ## 4. Sidecar JSON reference (`schemaVersion: 1`)
 

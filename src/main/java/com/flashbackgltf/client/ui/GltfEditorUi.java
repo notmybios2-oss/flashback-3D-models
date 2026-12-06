@@ -14,9 +14,14 @@ import java.util.Map;
 import java.util.Set;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.phys.HitResult;
+import org.lwjgl.glfw.GLFW;
 
 /**
- * Static entry points called by the UI mixins (always inside Flashback's active ImGui frame).
+ * Static entry points called by the UI mixins. Every entry point runs inside Flashback's active ImGui
+ * frame EXCEPT the GLFW-time key routing ({@link #shouldInterceptGlfwKey}, {@link #onGlfwKeyPress},
+ * {@link #onGlfwInactive}): {@code glfwPollEvents()} calls those while {@code GImGui == NULL}, so they read
+ * only the pure-Java {@link FrameInputSnapshot} and must never call {@code ImGui.*} / {@code ImGuizmo.*}
+ * (enforced by {@code FlashbackNonInterferenceTest}).
  * Every entry point is fail-safe: exceptions / linkage errors are caught, logged once, and the editor
  * disables itself for the session instead of breaking Flashback's UI. Everything is hidden (and every
  * input passes through untouched) while {@link LiveEditorContext#editorVisible()} is false.
@@ -41,8 +46,11 @@ public final class GltfEditorUi {
     private static final EditorKeyRouter KEYS = new EditorKeyRouter();
     /** Flashback's native timeline undo / redo, registered by {@code MixinTimelineWindow}. */
     private static volatile NativeHistory nativeHistory;
-    /** Popup state cached each frame for key classification inside the GLFW callback. */
-    private static volatile boolean anyPopupOpenCached;
+    /**
+     * Editor input state for the GLFW callback, written only inside {@code drawOverlayInternal()} (hooks A
+     * and D) and reset to {@link FrameInputSnapshot#INACTIVE} whenever the editor is not active.
+     */
+    private static volatile FrameInputSnapshot frameSnapshot = FrameInputSnapshot.INACTIVE;
     /** Flashback undo cursor as seen by {@code MixinTimelineWindow} this frame. */
     private static int probeFrame = -1;
     private static boolean fbCanUndo;
@@ -184,9 +192,17 @@ public final class GltfEditorUi {
     /** Hook A: right after {@code ImGui.newFrame()}, outside any window. */
     public static void beginGizmoFrame() {
         if (failed) {
+            resetInput();
             return;
         }
         try {
+            if (!active()) {
+                resetInput();
+            } else {
+                reconcileHeldKeys();
+            }
+            PANELS.resetFrameCapture();
+            TIMELINE.resetFrameCapture();
             GIZMO.beginFrame();
         } catch (RuntimeException | LinkageError e) {
             fail("beginGizmoFrame", e);
@@ -224,17 +240,52 @@ public final class GltfEditorUi {
     /** Hook D: after {@code TimelineWindow.render()}: floating windows, popups and hotkeys. */
     public static void renderOverlay() {
         if (!active()) {
+            resetInput();
             return;
         }
         try {
-            anyPopupOpenCached = ImGui.isPopupOpen("", ANY_POPUP);
             handleHotkeys();
             announceLoadErrors();
             PANELS.render(GIZMO);
             CONTROLLER.endFieldEditIfIdle(ImGui.isAnyItemActive());
+            captureFrameSnapshot();
         } catch (RuntimeException | LinkageError e) {
+            resetInput();
             fail("renderOverlay", e);
         }
+    }
+
+    /** End of hook D (ImGui context current): publishes this frame's {@link FrameInputSnapshot}. */
+    private static void captureFrameSnapshot() {
+        Minecraft mc = Minecraft.getInstance();
+        boolean popup = ReplayUI.hasAnyPopupOpen || ImGui.isPopupOpen("", ANY_POPUP);
+        boolean capture = GIZMO.mouseCaptured() || PANELS.propertiesFocusedOrHovered() || TIMELINE.rowsHovered();
+        frameSnapshot = new FrameInputSnapshot(mc != null && mc.screen == null, ImGui.getIO().getWantTextInput(), popup,
+                CONTROLLER.selectedId() != null, capture, CONTROLLER.hasSelectedKeys(), CONTROLLER.isKeyClipboardActive());
+    }
+
+    /** Editor inactive: every GLFW key passes through, queued / held keys are forgotten. */
+    private static void resetInput() {
+        frameSnapshot = FrameInputSnapshot.INACTIVE;
+        KEYS.clear();
+        KEYS.clearHeld();
+    }
+
+    /** Hook A: drops held movement keys whose RELEASE was lost (focus loss, camera grab change). */
+    private static void reconcileHeldKeys() {
+        try {
+            long window = Minecraft.getInstance().getWindow().handle();
+            if (window != 0L) {
+                KEYS.retainHeld(k -> GLFW.glfwGetKey(window, k) == GLFW.GLFW_PRESS);
+            }
+        } catch (RuntimeException | LinkageError e) {
+            KEYS.clearHeld();
+        }
+    }
+
+    /** The snapshot the GLFW callback reads (tests / diagnostics). */
+    public static FrameInputSnapshot frameSnapshot() {
+        return frameSnapshot;
     }
 
     private static void handleHotkeys() {
@@ -273,43 +324,80 @@ public final class GltfEditorUi {
         }
     }
 
-    // ------------------------------------------------------------------ GLFW key routing (M7)
+    // ------------------------------------------------------------------ GLFW key routing (M7 / M8)
+    // Runs inside glfwPollEvents() with GImGui == NULL: pure Java only, never ImGui / ImGuizmo.
 
-    private static EditorKeyRouter.KeyContext keyContext(ImGuiIO io) {
-        Minecraft mc = Minecraft.getInstance();
-        boolean editorActive = active() && mc != null && mc.screen == null;
-        return new EditorKeyRouter.KeyContext(editorActive, io != null && io.getWantTextInput(), anyPopupOpenCached,
-                ReplayUI.isMovingCamera(), CONTROLLER.selectedId() != null, CONTROLLER.hasSelectedKeys(),
-                CONTROLLER.isKeyClipboardActive(), HOTKEY_LETTER);
+    /** {@code ReplayUI.isMovingCamera()}: {@code isGrabbed()} + {@code getMouseHandledBy()} field reads. */
+    private static boolean movingCamera() {
+        try {
+            return ReplayUI.isMovingCamera();
+        } catch (RuntimeException | LinkageError e) {
+            return false;
+        }
+    }
+
+    private static boolean livePopupOpen() {
+        try {
+            return ReplayUI.hasAnyPopupOpen;
+        } catch (RuntimeException | LinkageError e) {
+            return false;
+        }
+    }
+
+    private static EditorKeyRouter.KeyContext keyContext() {
+        return new EditorKeyRouter.KeyContext(frameSnapshot, movingCamera(), livePopupOpen(), HOTKEY_LETTER);
     }
 
     /**
-     * {@code MixinCustomImGuiImplGlfw} ({@code shouldPassToMinecraft} head): true when the key is an
-     * editor shortcut, so Flashback hands it to ImGui instead of Minecraft / Iris (chat, walk, reload).
+     * {@code MixinCustomImGuiImplGlfw} ({@code shouldPassToMinecraft} head, GLFW time): true when the key
+     * is an editor shortcut, so Flashback hands it to ImGui instead of Minecraft / Iris (chat, reload).
+     * Movement keys in the open viewport always return false.
      */
-    public static boolean shouldInterceptGlfwKey(ImGuiIO io, int key, String keyName, boolean shift, boolean ctrl,
-            boolean alt) {
+    public static boolean shouldInterceptGlfwKey(int key, String keyName, boolean isMovementKey, boolean shift,
+            boolean ctrl, boolean alt) {
         if (failed) {
             return false;
         }
         try {
-            return EditorKeyRouter.classify(keyContext(io), key, keyName, shift, ctrl, alt) != null;
+            return KEYS.interceptDecision(keyContext(), key, keyName, isMovementKey, shift, ctrl, alt) != null;
         } catch (RuntimeException | LinkageError e) {
-            fail("shouldInterceptGlfwKey", e);
             return false;
         }
     }
 
-    /** {@code MixinCustomImGuiImplGlfw} ({@code keyCallback} head, GLFW_PRESS): queues an editor shortcut. */
-    public static void onGlfwKeyPress(int key, String keyName, boolean shift, boolean ctrl, boolean alt) {
+    /**
+     * {@code MixinCustomImGuiImplGlfw} ({@code keyCallback} head, GLFW time, any action): tracks held
+     * movement keys and queues editor shortcut presses.
+     */
+    public static void onGlfwKeyPress(int key, int action, String keyName, boolean isMovementKey, boolean shift,
+            boolean ctrl, boolean alt) {
         if (failed) {
             return;
         }
         try {
-            KEYS.onPress(keyContext(ImGui.getIO()), key, keyName, shift, ctrl, alt);
+            KEYS.onKeyEvent(keyContext(), key, keyName, action, isMovementKey, shift, ctrl, alt);
         } catch (RuntimeException | LinkageError e) {
-            fail("onGlfwKeyPress", e);
+            // never break Flashback's key callback; the key passes through
         }
+    }
+
+    /** {@code MixinCustomImGuiImplGlfw}: replay UI inactive / Minecraft screen open: forget editor input. */
+    public static void onGlfwInactive() {
+        resetInput();
+    }
+
+    // test hooks (package-private, used through UiHeadlessAccess)
+
+    static void setFrameSnapshotForTest(FrameInputSnapshot snap) {
+        frameSnapshot = snap == null ? FrameInputSnapshot.INACTIVE : snap;
+    }
+
+    static EditorKeyRouter keyRouter() {
+        return KEYS;
+    }
+
+    static boolean isFailed() {
+        return failed;
     }
 
     /** {@code MixinTimelineWindow}: Flashback's native undo / redo for layout-remapped Ctrl+Z / Ctrl+Y. */

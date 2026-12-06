@@ -10,6 +10,8 @@ import com.flashbackgltf.core.persistence.TextureFilter;
 import com.flashbackgltf.core.timeline.PlayMode;
 import imgui.moulberry90.ImGui;
 import imgui.moulberry90.flag.ImGuiCond;
+import imgui.moulberry90.flag.ImGuiFocusedFlags;
+import imgui.moulberry90.flag.ImGuiHoveredFlags;
 import imgui.moulberry90.type.ImBoolean;
 import imgui.moulberry90.type.ImInt;
 import imgui.moulberry90.type.ImString;
@@ -48,6 +50,7 @@ final class EditorPanels {
     private final PropMenus menus;
 
     private final ImBoolean inspectorOpen = new ImBoolean(false);
+    private boolean propertiesCapture;
     private boolean focusProperties;
 
     // add modal
@@ -78,6 +81,15 @@ final class EditorPanels {
     /** Shared categorised prop menus (viewport + timeline track popups). */
     PropMenus menus() {
         return menus;
+    }
+
+    /** "3D Object Properties" focused or hovered this frame (GLFW key routing snapshot). */
+    boolean propertiesFocusedOrHovered() {
+        return propertiesCapture;
+    }
+
+    void resetFrameCapture() {
+        propertiesCapture = false;
     }
 
     ImBoolean inspectorOpen() {
@@ -284,6 +296,8 @@ final class EditorPanels {
             if (!visible) {
                 return;
             }
+            propertiesCapture = ImGui.isWindowFocused(ImGuiFocusedFlags.RootAndChildWindows)
+                    || ImGui.isWindowHovered(ImGuiHoveredFlags.RootAndChildWindows);
             ClientSceneController c = ctl.scene();
             if (c == null) {
                 ImGui.text("No replay open.");
@@ -527,7 +541,7 @@ final class EditorPanels {
         } else {
             ImGui.textDisabled("(off: edits move the base transform only)");
         }
-        ImGui.textDisabled("Hotkeys over the viewport: T / R / S (not while flying), Esc cancels a drag.");
+        ImGui.textDisabled("Hotkeys: T / R / Alt+S (S over the gizmo or this window); ZQSD/WASD always fly. Esc cancels a drag.");
     }
 
     private void renderTransform(String id, int tick) {
