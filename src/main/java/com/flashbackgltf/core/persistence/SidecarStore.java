@@ -32,7 +32,9 @@ import java.util.regex.Pattern;
  * </ul>
  *
  * <p>This store never reads or writes Flashback's own files ({@code editor_states/}, replay zips):
- * every write target is checked to be a direct child of one of the two managed directories.
+ * every write target is checked to be a direct child of one of the two managed directories (the only
+ * non-{@code .json} file it writes is {@code gltf_states/<uuid>.json.v1.bak}, a copy kept once when a
+ * schema 1 sidecar is first overwritten with schema 2).
  * Writes are atomic (temp file in the same directory + fsync + atomic rename). On Windows the rename
  * can fail transiently with {@code AccessDeniedException} / {@code FileSystemException} while an
  * antivirus, sync client or editor holds the target: it is retried {@link #MOVE_RETRY_BACKOFF_MS}
@@ -44,6 +46,8 @@ public final class SidecarStore {
     public static final String STATES_DIR = "gltf_states";
     public static final String SCENES_DIR = "gltf_scenes";
     public static final String EXTENSION = ".json";
+    /** Suffix of the one-time copy of a schema 1 replay sidecar: {@code <uuid>.json.v1.bak}. */
+    public static final String V1_BACKUP_SUFFIX = ".json.v1.bak";
     private static final String TEMP_SUFFIX = ".tmp";
 
     private static final Pattern SCENE_NAME = Pattern.compile("[a-zA-Z0-9._-]{1,64}");
@@ -152,6 +156,11 @@ public final class SidecarStore {
         return checkedChild(statesDir, canonicalReplayUuid(replayUuid) + EXTENSION);
     }
 
+    /** {@code gltf_states/<uuid>.json.v1.bak}: backup of a schema 1 sidecar before its first schema 2 save. */
+    public Path replayBackupPath(String replayUuid) {
+        return checkedChild(statesDir, canonicalReplayUuid(replayUuid) + V1_BACKUP_SUFFIX);
+    }
+
     public Path scenePath(String sceneName) {
         return checkedChild(scenesDir, validateSceneName(sceneName) + EXTENSION);
     }
@@ -173,10 +182,24 @@ public final class SidecarStore {
         Path parent = p.getParent();
         String fileName = p.getFileName() == null ? "" : p.getFileName().toString();
         boolean managedDir = statesDir.equals(parent) || scenesDir.equals(parent);
-        boolean managedName = fileName.endsWith(EXTENSION) || fileName.endsWith(TEMP_SUFFIX);
+        boolean managedName = fileName.endsWith(EXTENSION) || fileName.endsWith(TEMP_SUFFIX)
+                || (statesDir.equals(parent) && isReplayBackupName(fileName));
         if (!managedDir || !managedName) {
             throw new IllegalStateException("Refusing to write outside " + STATES_DIR + "/ and "
                     + SCENES_DIR + "/: " + p);
+        }
+    }
+
+    /** {@code <canonical uuid>.json.v1.bak} (the only backup name the write guard accepts). */
+    static boolean isReplayBackupName(String fileName) {
+        if (!fileName.endsWith(V1_BACKUP_SUFFIX)) {
+            return false;
+        }
+        String uuid = fileName.substring(0, fileName.length() - V1_BACKUP_SUFFIX.length());
+        try {
+            return canonicalReplayUuid(uuid).equals(uuid);
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 
@@ -195,11 +218,56 @@ public final class SidecarStore {
         return state;
     }
 
+    /**
+     * Writes the replay sidecar (schema 2). When this overwrites a schema 1 file (on-disk version 1, or
+     * the state was migrated from schema 1) and no {@code <uuid>.json.v1.bak} exists yet, the old file is
+     * first copied there. Checked once per UUID and store instance.
+     */
     public void saveReplay(ReplayGltfState state) throws IOException {
         Objects.requireNonNull(state, "state");
         String uuid = canonicalReplayUuid(state.replayUuid);
         state.replayUuid = uuid;
-        atomicWrite(replayPath(uuid), GltfJson.toJson(state));
+        String json = GltfJson.toJson(state);
+        Path target = replayPath(uuid);
+        if (state.migratedFromV1 || !backupChecked.contains(uuid)) {
+            backupV1IfNeeded(uuid, target, state.migratedFromV1);
+            backupChecked.add(uuid);
+            state.migratedFromV1 = false;
+        }
+        atomicWrite(target, json);
+    }
+
+    private final Set<String> backupChecked = new java.util.HashSet<>();
+
+    private void backupV1IfNeeded(String uuid, Path target, boolean migrated) throws IOException {
+        Path backup = replayBackupPath(uuid);
+        if (Files.exists(backup)) {
+            return;
+        }
+        Optional<String> existing = readIfExists(target);
+        if (existing.isEmpty()) {
+            return;
+        }
+        if (!migrated && onDiskSchemaVersion(existing.get()) >= 2) {
+            return;
+        }
+        atomicWrite(backup, existing.get());
+    }
+
+    /** schemaVersion of a sidecar document (1 when missing or unreadable as a number). */
+    static int onDiskSchemaVersion(String json) {
+        try {
+            com.google.gson.JsonElement root = com.google.gson.JsonParser.parseString(json);
+            if (root != null && root.isJsonObject()) {
+                com.google.gson.JsonElement v = root.getAsJsonObject().get("schemaVersion");
+                if (v != null && v.isJsonPrimitive() && v.getAsJsonPrimitive().isNumber()) {
+                    return v.getAsInt();
+                }
+            }
+        } catch (RuntimeException e) {
+            // malformed: treat as legacy so the original bytes are preserved
+        }
+        return GltfJson.LEGACY_SCHEMA_VERSION;
     }
 
     // ------------------------------------------------------------------ scene scope

@@ -40,11 +40,18 @@ import org.joml.Vector3f;
  * <p>Write side: pretty printed, no HTML escaping, non-finite numbers rejected with
  * {@link GltfJsonException}. Read side: missing fields keep POJO defaults, unknown enum names fall
  * back to defaults, light overrides are clamped to 0..15, lists are de-nulled and keyframes sorted
- * by tick. Documents with {@code schemaVersion > 1} are rejected; a missing version means 1.
+ * by tick. Documents with {@code schemaVersion > 2} (or {@code < 1}) are rejected; a missing version
+ * means 1. Replay sidecars are written as schema 2 (per-Flashback-scene buckets, see
+ * {@link SceneBuckets}); World Preset files ({@code gltf_scenes/}) did not change and are still written
+ * as schema {@value #PRESET_SCHEMA_VERSION} so older builds keep reading them.
  */
 public final class GltfJson {
 
-    public static final int CURRENT_SCHEMA_VERSION = 1;
+    public static final int CURRENT_SCHEMA_VERSION = 2;
+    /** Version written into World Preset ({@code gltf_scenes/}) files; their format is unchanged. */
+    public static final int PRESET_SCHEMA_VERSION = 1;
+    /** Schema 1: flat {@code props} per replay. */
+    public static final int LEGACY_SCHEMA_VERSION = 1;
 
     private static final Gson GSON = new GsonBuilder()
             .setPrettyPrinting()
@@ -84,11 +91,49 @@ public final class GltfJson {
 
     public static String toJson(ReplayGltfState state) {
         Objects.requireNonNull(state, "state");
-        List<PropDefinition> props = state.props == null ? List.of() : state.props;
-        for (PropDefinition p : props) {
-            validateFinite(p);
+        forEachProp(state, GltfJson::validateFinite);
+        int version = state.schemaVersion;
+        state.schemaVersion = CURRENT_SCHEMA_VERSION;
+        try {
+            JsonObject tree = GSON.toJsonTree(state).getAsJsonObject();
+            JsonElement legacy = tree.get("props");
+            if (legacy != null && legacy.isJsonArray() && legacy.getAsJsonArray().isEmpty()) {
+                tree.remove("props"); // schema 2 keeps props in sceneBuckets; never duplicate them
+            }
+            return GSON.toJson(tree) + "\n";
+        } catch (IllegalArgumentException e) {
+            throw new GltfJsonException("Cannot serialize sidecar state: " + e.getMessage(), e);
+        } finally {
+            state.schemaVersion = version;
         }
-        return write(state);
+    }
+
+    /** Visits every prop stored in a replay sidecar (legacy, buckets, replay-wide, trash). */
+    static void forEachProp(ReplayGltfState state, java.util.function.Consumer<PropDefinition> action) {
+        visit(state.props, action);
+        visit(state.replayWideProps, action);
+        if (state.sceneBuckets != null) {
+            for (SceneBucket b : state.sceneBuckets) {
+                if (b != null) {
+                    visit(b.props, action);
+                }
+            }
+        }
+        if (state.trashedSceneBuckets != null) {
+            for (TrashedSceneBucket t : state.trashedSceneBuckets) {
+                if (t != null) {
+                    visit(t.props, action);
+                }
+            }
+        }
+    }
+
+    private static void visit(List<PropDefinition> props, java.util.function.Consumer<PropDefinition> action) {
+        if (props != null) {
+            for (PropDefinition p : props) {
+                action.accept(p);
+            }
+        }
     }
 
     public static String toJson(SceneGltfState state) {
@@ -116,8 +161,10 @@ public final class GltfJson {
 
     public static ReplayGltfState readReplay(Reader reader) {
         JsonObject root = parseRoot(reader);
+        int version = root.get("schemaVersion").getAsInt();
         ReplayGltfState state = bind(root, ReplayGltfState.class);
         state.legacyUiState = !root.has("expandedPropIds");
+        state.loadedSchemaVersion = version;
         normalize(state);
         return state;
     }
@@ -146,7 +193,7 @@ public final class GltfJson {
         JsonObject obj = root.getAsJsonObject();
         JsonElement version = obj.get("schemaVersion");
         if (version == null || version.isJsonNull()) {
-            obj.addProperty("schemaVersion", CURRENT_SCHEMA_VERSION);
+            obj.addProperty("schemaVersion", LEGACY_SCHEMA_VERSION); // documented: missing means 1
             return obj;
         }
         int v;
@@ -193,6 +240,38 @@ public final class GltfJson {
         s.linkedScenes = cleanStrings(s.linkedScenes);
         s.hiddenSharedPropIds = cleanStrings(s.hiddenSharedPropIds);
         s.props = cleanProps(s.props);
+        s.replayWideProps = cleanProps(s.replayWideProps);
+        List<SceneBucket> buckets = new ArrayList<>();
+        if (s.sceneBuckets != null) {
+            for (SceneBucket b : s.sceneBuckets) {
+                if (b == null) {
+                    continue;
+                }
+                b.index = Math.max(0, b.index);
+                b.nameHint = b.nameHint == null ? "" : b.nameHint;
+                b.props = cleanProps(b.props);
+                b.hiddenSharedPropIds = cleanStrings(b.hiddenSharedPropIds);
+                buckets.add(b);
+            }
+        }
+        buckets.sort(Comparator.comparingInt(b -> b.index)); // stable: duplicates keep file order
+        s.sceneBuckets = buckets;
+        List<TrashedSceneBucket> trash = new ArrayList<>();
+        if (s.trashedSceneBuckets != null) {
+            for (TrashedSceneBucket t : s.trashedSceneBuckets) {
+                if (t == null) {
+                    continue;
+                }
+                t.nameHint = t.nameHint == null ? "" : t.nameHint;
+                t.props = cleanProps(t.props);
+                t.hiddenSharedPropIds = cleanStrings(t.hiddenSharedPropIds);
+                trash.add(t);
+            }
+        }
+        while (trash.size() > SceneBuckets.MAX_TRASHED) {
+            trash.remove(0);
+        }
+        s.trashedSceneBuckets = trash;
         java.util.Set<String> expanded = new java.util.LinkedHashSet<>();
         if (s.expandedPropIds != null) {
             for (String id : s.expandedPropIds) {
@@ -214,7 +293,7 @@ public final class GltfJson {
     }
 
     static void normalize(SceneGltfState s) {
-        s.schemaVersion = CURRENT_SCHEMA_VERSION;
+        s.schemaVersion = PRESET_SCHEMA_VERSION;
         s.props = cleanProps(s.props);
     }
 

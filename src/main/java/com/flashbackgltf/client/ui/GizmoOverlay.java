@@ -229,6 +229,14 @@ final class GizmoOverlay {
         }
     }
 
+    private String placementBadge(EditorUiController.Placement p) {
+        return switch (p.scope()) {
+            case THIS_SCENE -> "[Scene: " + ctl.activeSceneName() + "]";
+            case ALL_SCENES -> "[All Scenes]";
+            case WORLD_PRESET -> "[Preset: " + p.sceneName() + "]";
+        };
+    }
+
     private void renderPlacement(ImDrawList draw, GizmoMath.Rect rect, Vec3 cam, float mx, float my, boolean canInteract) {
         if (ImGui.isKeyPressed(ImGuiKey.Escape)) {
             ctl.cancelPlacement();
@@ -264,7 +272,7 @@ final class GizmoOverlay {
         }
         EditorUiController.Placement p = ctl.placement();
         draw.addText(rect.x() + 8, rect.y() + 8, PREVIEW_COLOUR,
-                "Click to place " + p.modelPath() + (p.sceneName() == null ? " [Per-Replay]" : " [Shared: " + p.sceneName() + "]")
+                "Click to place " + p.modelPath() + " " + placementBadge(p)
                         + "  (Esc / right-click: cancel)");
     }
 

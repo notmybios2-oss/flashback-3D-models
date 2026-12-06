@@ -16,8 +16,11 @@ import com.flashbackgltf.core.math.Bounds3d;
 import com.flashbackgltf.core.math.Bounds3f;
 import com.flashbackgltf.core.persistence.GltfJson;
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.PropScope;
 import com.flashbackgltf.core.persistence.ReplayGltfState;
+import com.flashbackgltf.core.persistence.SceneBucket;
 import com.flashbackgltf.core.persistence.SidecarStore;
+import com.flashbackgltf.core.persistence.TrashedSceneBucket;
 import com.flashbackgltf.core.runtime.PoseEvaluator;
 import com.flashbackgltf.core.runtime.PosedInstance;
 import com.flashbackgltf.core.timeline.InterpolationMode;
@@ -53,6 +56,10 @@ import org.joml.Vector3f;
  * {@link PropState} of every prop it touched. Discrete actions run through {@code transact};
  * inspector widgets call {@link #recordUndo(String, String)} when they become active, which opens a
  * pending transaction that is committed when the widget is released (or before the next action).
+ *
+ * <p>M9: one {@link EditHistory} per Flashback scene (keyed by {@link ClientSceneController#activeSceneKey()}).
+ * Before the active scene changes, open drags / field sessions are committed into the old scene's
+ * history; afterwards a selection that does not exist in the new scene is dropped.
  */
 public final class EditorUiController {
 
@@ -83,10 +90,21 @@ public final class EditorUiController {
         }
     }
 
-    /** Pending click-to-place request: model path and target scope ({@code sceneName == null} = replay). */
-    public record Placement(String modelPath, String sceneName, String name) {
+    /**
+     * Pending click-to-place request: model path and target scope ({@code sceneName} = World Preset name
+     * for {@link PropScope#WORLD_PRESET}, null otherwise).
+     */
+    public record Placement(String modelPath, PropScope scope, String sceneName, String name) {
+        public Placement {
+            scope = scope == null ? (sceneName == null ? PropScope.THIS_SCENE : PropScope.WORLD_PRESET) : scope;
+        }
+
+        public Placement(String modelPath, String sceneName, String name) {
+            this(modelPath, null, sceneName, name);
+        }
+
         public Placement(String modelPath, String sceneName) {
-            this(modelPath, sceneName, null);
+            this(modelPath, null, sceneName, null);
         }
     }
 
@@ -114,6 +132,8 @@ public final class EditorUiController {
         final Map<String, PropState> before = new LinkedHashMap<>();
         final String selectionBefore;
         final boolean explicit;
+        /** Non-prop side effect of this step (restore of a deleted scene), or null. */
+        EditHistory.Effect effect;
 
         Pending(long seq, String label, String selectionBefore, boolean explicit) {
             this.seq = seq;
@@ -154,7 +174,21 @@ public final class EditorUiController {
     private long dragSeq;
     private String dragId;
     private boolean dragCancelled;
-    private final EditHistory history = new EditHistory();
+    /** One history per Flashback scene (identity of the scene object). */
+    private final Map<Object, EditHistory> histories = new java.util.IdentityHashMap<>();
+    /** Controller this editor listens to for scene switches. */
+    private ClientSceneController listeningTo;
+    private final ClientSceneController.SceneListener sceneListener = new ClientSceneController.SceneListener() {
+        @Override
+        public void beforeActiveSceneChange(Object oldToken, Object newToken) {
+            onBeforeSceneChange();
+        }
+
+        @Override
+        public void afterScenesChanged() {
+            onAfterScenesChanged();
+        }
+    };
     private Pending pending;
     private String lastHistoryLabel;
     private final Map<String, EulerEntry> eulerCache = new LinkedHashMap<>(64, 0.75f, true) {
@@ -190,6 +224,13 @@ public final class EditorUiController {
     public ClientSceneController scene() {
         ClientSceneController c = controller.get();
         String uuid = c == null ? null : c.getActiveReplayUuid();
+        if (c != null && c != listeningTo) {
+            if (listeningTo != null) {
+                listeningTo.removeSceneListener(sceneListener);
+            }
+            c.addSceneListener(sceneListener);
+            listeningTo = c;
+        }
         if (!Objects.equals(uuid, replayUuid)) {
             replayUuid = uuid;
             resetTransientState();
@@ -214,7 +255,7 @@ public final class EditorUiController {
         dragCancelled = false;
         pending = null;
         restBounds.clear();
-        history.clear();
+        histories.clear();
         eulerCache.clear();
     }
 
@@ -270,9 +311,194 @@ public final class EditorUiController {
         return c == null ? List.of() : c.listEditableProps();
     }
 
-    /** "[Per-Replay]" or "[Scene: name]". */
+    /** "[This Scene]", "[All Scenes]" or "[Preset: name]". */
     public static String scopeBadge(PropLocation loc) {
-        return loc.sceneName() == null ? "[Per-Replay]" : "[Scene: " + loc.sceneName() + "]";
+        return scopeBadge(loc, null);
+    }
+
+    /** "[Scene: active name]", "[All Scenes]" or "[Preset: name]". */
+    public static String scopeBadge(PropLocation loc, String activeSceneName) {
+        return switch (loc.scope()) {
+            case THIS_SCENE -> activeSceneName == null ? "[This Scene]" : "[Scene: " + activeSceneName + "]";
+            case ALL_SCENES -> "[All Scenes]";
+            case WORLD_PRESET -> "[Preset: " + loc.sceneName() + "]";
+        };
+    }
+
+    /** Badge with the active Flashback scene name. */
+    public String badgeOf(PropLocation loc) {
+        return scopeBadge(loc, activeSceneName());
+    }
+
+    /** Long scope description for tooltips ("Scope: This Scene (Scene 1)"). */
+    public String scopeLabel(PropLocation loc) {
+        return switch (loc.scope()) {
+            case THIS_SCENE -> "This Scene (" + activeSceneName() + ")";
+            case ALL_SCENES -> PropScope.ALL_SCENES.label();
+            case WORLD_PRESET -> "World Preset '" + loc.sceneName() + "' (Cross-Replay)";
+        };
+    }
+
+    // ------------------------------------------------------------------ Flashback scenes (M9)
+
+    /** Name of the active Flashback scene ("Scene 1" when unknown). */
+    public String activeSceneName() {
+        ClientSceneController c = scene();
+        return c == null ? "Scene 1" : c.activeSceneName();
+    }
+
+    /** Key of the active scene's history (Flashback scene object identity). */
+    public Object historySceneKey() {
+        ClientSceneController c = controller.get();
+        return c == null || c.getActiveReplayUuid() == null ? NO_SCENE : c.activeSceneKey();
+    }
+
+    private static final Object NO_SCENE = new Object();
+
+    private void onBeforeSceneChange() {
+        try {
+            settleHistory(); // commit drags / field sessions into the OLD scene's history
+        } catch (RuntimeException e) {
+            pending = null;
+        }
+        placement = null;
+    }
+
+    private void onAfterScenesChanged() {
+        ClientSceneController c = controller.get();
+        if (c == null) {
+            return;
+        }
+        if (selectedId != null && c.findProp(selectedId) == null) {
+            selectedId = null; // a This Scene prop of the previous scene
+            dragPivot = null;
+        }
+        reconcileKeySelection();
+        java.util.Set<Object> live = c.liveSceneTokens();
+        histories.keySet().removeIf(k -> k != c.activeSceneKey() && !live.contains(k)); // deleted scenes
+    }
+
+    /** Buckets of OTHER Flashback scenes that hold props ("Copy 3D Objects from Scene"). */
+    public List<SceneBucket> copySources() {
+        ClientSceneController c = scene();
+        if (c == null) {
+            return List.of();
+        }
+        List<SceneBucket> out = new ArrayList<>();
+        for (SceneBucket b : c.getSceneBuckets()) {
+            if (b.index != c.activeSceneIndex() && !b.props.isEmpty()) {
+                out.add(b);
+            }
+        }
+        return out;
+    }
+
+    /** Deleted-scene entries that can be restored, oldest first. */
+    public List<TrashedSceneBucket> trashedScenes() {
+        ClientSceneController c = scene();
+        return c == null ? List.of() : c.getTrashedSceneBuckets();
+    }
+
+    /** Number of This Scene props of the active Flashback scene. */
+    public int thisSceneCount() {
+        ClientSceneController c = scene();
+        if (c == null) {
+            return 0;
+        }
+        int n = 0;
+        for (PropLocation loc : c.listEditableProps()) {
+            n += loc.scope() == PropScope.THIS_SCENE ? 1 : 0;
+        }
+        return n;
+    }
+
+    /**
+     * Deep-copies every prop (keyframes included) of the scene bucket at {@code sourceIndex} into the
+     * active scene with brand-new ids. One undo step. Returns the new ids.
+     */
+    public List<String> copyPropsFromScene(int sourceIndex) {
+        ClientSceneController c = requireScene();
+        SceneBucket src = null;
+        for (SceneBucket b : c.getSceneBuckets()) {
+            if (b.index == sourceIndex) {
+                src = b;
+            }
+        }
+        if (src == null || sourceIndex == c.activeSceneIndex() || src.props.isEmpty()) {
+            return List.of();
+        }
+        List<PropDefinition> copies = new ArrayList<>();
+        for (PropDefinition p : src.props) {
+            PropDefinition copy = GltfJson.copyProp(p);
+            copy.id = freshId(c);
+            copies.add(copy);
+        }
+        return addCopies(c, "Copy 3D Objects from " + src.nameHint, copies, null);
+    }
+
+    /**
+     * Restores the props of a deleted Flashback scene into the active scene (fresh ids on collision)
+     * and removes the trash entry. One undo step (the entry comes back on undo).
+     */
+    public List<String> restoreDeletedScene(TrashedSceneBucket entry) {
+        ClientSceneController c = requireScene();
+        if (entry == null || c.getTrashedSceneBuckets().stream().noneMatch(t -> t == entry)) {
+            return List.of();
+        }
+        List<PropDefinition> copies = new ArrayList<>();
+        for (PropDefinition p : entry.props) {
+            copies.add(GltfJson.copyProp(p));
+        }
+        int[] pos = {-1};
+        EditHistory.Effect effect = new EditHistory.Effect() {
+            @Override
+            public void undo() {
+                c.insertTrashedSceneBucket(pos[0], entry);
+            }
+
+            @Override
+            public void redo() {
+                c.removeTrashedSceneBucket(entry);
+            }
+        };
+        return addCopies(c, "Restore Deleted Scene Props", copies, () -> {
+            pos[0] = c.removeTrashedSceneBucket(entry);
+            for (PropDefinition copy : copies) {
+                if (copy.id == null || c.isPropIdTaken(copy.id)) {
+                    copy.id = freshId(c);
+                }
+            }
+            return effect;
+        });
+    }
+
+    private static String freshId(ClientSceneController c) {
+        String id;
+        do {
+            id = java.util.UUID.randomUUID().toString();
+        } while (c.isPropIdTaken(id));
+        return id;
+    }
+
+    private List<String> addCopies(ClientSceneController c, String label, List<PropDefinition> copies,
+            Supplier<EditHistory.Effect> before) {
+        if (copies.isEmpty()) {
+            return List.of();
+        }
+        return transact(label, List.of(), () -> {
+            if (before != null && pending != null) {
+                pending.effect = before.get();
+            } else if (before != null) {
+                before.get();
+            }
+            List<String> ids = new ArrayList<>();
+            for (PropDefinition copy : copies) {
+                trackAbsent(copy.id);
+                ids.add(c.addProp(PropScope.THIS_SCENE, null, copy));
+            }
+            select(ids.get(0));
+            return ids;
+        });
     }
 
     // ------------------------------------------------------------------ history core
@@ -285,7 +511,7 @@ public final class EditorUiController {
         }
         ReplayGltfState rs = c.getReplayState();
         Integer colour = rs == null ? null : rs.trackColourOverrides.get(id);
-        return new PropState(GltfJson.copyProp(loc.prop()), loc.sceneName(), c.isSharedPropHidden(id),
+        return new PropState(GltfJson.copyProp(loc.prop()), loc.scope(), loc.sceneName(), c.isSharedPropHidden(id),
                 c.isPropExpanded(id), colour);
     }
 
@@ -296,7 +522,8 @@ public final class EditorUiController {
         if (!a.exists()) {
             return true;
         }
-        return Objects.equals(a.sceneName(), b.sceneName()) && a.hiddenInReplay() == b.hiddenInReplay()
+        return a.scope() == b.scope() && Objects.equals(a.sceneName(), b.sceneName())
+                && a.hiddenInReplay() == b.hiddenInReplay()
                 && a.expanded() == b.expanded() && Objects.equals(a.trackColourOverride(), b.trackColourOverride())
                 && GltfJson.gson().toJson(a.prop()).equals(GltfJson.gson().toJson(b.prop()));
     }
@@ -334,7 +561,7 @@ public final class EditorUiController {
                 changes.add(new PropChange(e.getKey(), e.getValue(), after));
             }
         }
-        history.push(new Transaction(p.seq, p.label, changes, p.selectionBefore, selectedId));
+        history().push(new Transaction(p.seq, p.label, changes, p.selectionBefore, selectedId, p.effect));
     }
 
     /**
@@ -415,29 +642,29 @@ public final class EditorUiController {
     }
 
     private void dropStaleRedo() {
-        if (FlashbackUndoTracker.gltfRedoStale(history)) {
-            history.clearRedo();
+        if (FlashbackUndoTracker.gltfRedoStale(history(), historySceneKey())) {
+            history().clearRedo();
         }
     }
 
     public boolean canUndo() {
-        return history.canUndo() || pending != null;
+        return history().canUndo() || pending != null;
     }
 
     public boolean canRedo() {
         dropStaleRedo();
-        return history.canRedo() && pending == null;
+        return history().canRedo() && pending == null;
     }
 
     public int undoDepth() {
         if (pending != null && !fieldDeferred) {
             flushPending();
         }
-        return history.undoSize();
+        return history().undoSize();
     }
 
     public int redoDepth() {
-        return history.redoSize();
+        return history().redoSize();
     }
 
     /** Label of the step Undo would revert, or null. */
@@ -445,7 +672,7 @@ public final class EditorUiController {
         if (pending != null) {
             return pending.label;
         }
-        Transaction t = history.peekUndo();
+        Transaction t = history().peekUndo();
         return t == null ? null : t.label();
     }
 
@@ -454,17 +681,17 @@ public final class EditorUiController {
         if (!canRedo()) {
             return null;
         }
-        Transaction t = history.peekRedo();
+        Transaction t = history().peekRedo();
         return t == null ? null : t.label();
     }
 
     /** {@link HistorySeq} stamp of the step Undo would revert ({@link EditHistory#NONE} when empty). */
     public long peekUndoSeq() {
-        return pending != null ? pending.seq : history.peekUndoSeq();
+        return pending != null ? pending.seq : history().peekUndoSeq();
     }
 
     public long peekRedoSeq() {
-        return canRedo() ? history.peekRedoSeq() : EditHistory.NONE;
+        return canRedo() ? history().peekRedoSeq() : EditHistory.NONE;
     }
 
     /** Label of the last undone / redone step (toast text). */
@@ -472,16 +699,21 @@ public final class EditorUiController {
         return lastHistoryLabel;
     }
 
-    /** Direct access for tests / arbitration. */
+    /** History of the active Flashback scene (created on first use). Direct access for tests / arbitration. */
     EditHistory history() {
-        return history;
+        return histories.computeIfAbsent(historySceneKey(), k -> new EditHistory());
+    }
+
+    /** Number of per-scene histories currently kept (test hook). */
+    int historyCount() {
+        return histories.size();
     }
 
     /** Reverts the most recent transaction (one atomic step). */
     public boolean undo() {
         ClientSceneController c = requireScene();
         settleHistory();
-        Transaction t = history.popUndo();
+        Transaction t = history().popUndo();
         if (t == null) {
             return false;
         }
@@ -495,7 +727,7 @@ public final class EditorUiController {
         ClientSceneController c = requireScene();
         settleHistory();
         dropStaleRedo();
-        Transaction t = history.popRedo();
+        Transaction t = history().popRedo();
         if (t == null) {
             return false;
         }
@@ -512,7 +744,13 @@ public final class EditorUiController {
                 for (int i = ch.size() - 1; i >= 0; i--) {
                     applyState(c, ch.get(i).id(), ch.get(i).before());
                 }
+                if (t.effect() != null) {
+                    t.effect().undo();
+                }
             } else {
+                if (t.effect() != null) {
+                    t.effect().redo();
+                }
                 for (PropChange pc : ch) {
                     applyState(c, pc.id(), pc.after());
                 }
@@ -541,10 +779,10 @@ public final class EditorUiController {
         PropDefinition copy = GltfJson.copyProp(s.prop());
         copy.id = id;
         if (cur == null) {
-            c.addProp(s.sceneName(), copy);
+            c.addProp(s.scope(), s.sceneName(), copy);
         } else {
-            if (!Objects.equals(cur.sceneName(), s.sceneName())) {
-                c.moveProp(id, s.sceneName());
+            if (cur.scope() != s.scope() || !Objects.equals(cur.sceneName(), s.sceneName())) {
+                c.moveProp(id, s.scope(), s.sceneName());
             }
             c.updateProp(copy);
         }
@@ -589,7 +827,10 @@ public final class EditorUiController {
         return dot > 0 ? n.substring(0, dot) : n;
     }
 
-    /** Creates a prop at {@code position} in the replay or a shared scene and selects it (undoable). */
+    /**
+     * Creates a prop at {@code position} and selects it (undoable). {@code sceneName == null} = This
+     * Scene (the active Flashback scene, default), otherwise that World Preset.
+     */
     public String addProp(String modelPath, String sceneName, Vector3d position) {
         return addProp(modelPath, sceneName, position, null);
     }
@@ -600,27 +841,41 @@ public final class EditorUiController {
 
     /** Arms click-to-place with an optional display name (null / blank = derived from the model). */
     public void armPlacement(String modelPath, String sceneName, String name) {
+        armPlacement(modelPath, null, sceneName, name);
+    }
+
+    /** Arms click-to-place into {@code scope} ({@code presetName} for World Presets). */
+    public void armPlacement(String modelPath, PropScope scope, String presetName, String name) {
         scene(); // sync active replay UUID first so the next scene() check does not reset placement
-        placement = new Placement(Objects.requireNonNull(modelPath, "modelPath"), sceneName, name);
+        placement = new Placement(Objects.requireNonNull(modelPath, "modelPath"), scope, presetName, name);
     }
 
     /** {@link #addProp(String, String, Vector3d)} with an explicit display name (single save). */
     public String addProp(String modelPath, String sceneName, Vector3d position, String name) {
-        return addPropAs("Add Prop", modelPath, sceneName, position, name);
+        return addPropAs("Add Prop", modelPath, null, sceneName, position, name);
     }
 
-    private String addPropAs(String label, String modelPath, String sceneName, Vector3d position, String name) {
+    /** Creates a prop in {@code scope} ({@code presetName} for World Presets); selects it; undoable. */
+    public String addProp(String modelPath, PropScope scope, String presetName, Vector3d position, String name) {
+        return addPropAs("Add Prop", modelPath, scope, presetName, position, name);
+    }
+
+    private String addPropAs(String label, String modelPath, PropScope scopeOrNull, String sceneName,
+            Vector3d position, String name) {
         ClientSceneController c = requireScene();
         Objects.requireNonNull(modelPath, "modelPath");
-        if (sceneName != null) {
+        PropScope scope = scopeOrNull != null ? scopeOrNull
+                : sceneName == null ? PropScope.THIS_SCENE : PropScope.WORLD_PRESET;
+        if (scope == PropScope.WORLD_PRESET) {
             SidecarStore.validateSceneName(sceneName);
         }
+        String preset = scope == PropScope.WORLD_PRESET ? sceneName : null;
         PropDefinition p = new PropDefinition();
         p.assetPath = modelPath;
         p.name = name == null || name.isBlank() ? defaultName(modelPath) : name.trim();
         p.position = new Vector3d(position);
         return transact(label, List.of(), () -> {
-            String id = c.addProp(sceneName, p);
+            String id = c.addProp(scope, preset, p);
             trackAbsent(id);
             select(id);
             return id;
@@ -643,7 +898,8 @@ public final class EditorUiController {
         }
         placement = null;
         // M7: the bottom-center of the model bounds lands on the clicked point (off-origin models)
-        return addPropAs("Place Prop", p.modelPath(), p.sceneName(), placementPosition(p.modelPath(), hit), p.name());
+        return addPropAs("Place Prop", p.modelPath(), p.scope(), p.sceneName(), placementPosition(p.modelPath(), hit),
+                p.name());
     }
 
     /** Copies a prop (new id, " copy" suffix, +1 X) into the same scope; selects and returns it. */
@@ -674,7 +930,7 @@ public final class EditorUiController {
                     new Vector3d(k.position()).add(offset), k.rotation(), k.scale(), k.interpolation()));
         }
         return transact("Duplicate Prop", List.of(), () -> {
-            String newId = c.addProp(loc.sceneName(), copy);
+            String newId = c.addProp(loc.scope(), loc.sceneName(), copy);
             trackAbsent(newId);
             select(newId);
             return newId;
@@ -683,20 +939,33 @@ public final class EditorUiController {
 
     // ------------------------------------------------------------------ scope
 
+    /** "Promote to World Preset": moves the prop into {@code gltf_scenes/<sceneName>.json} (undoable). */
     public boolean moveToScene(String id, String sceneName) {
         ClientSceneController c = requireScene();
         String target = SidecarStore.validateSceneName(sceneName);
-        return transact("Move Scope", List.of(id), () -> c.moveProp(id, target));
+        return transact("Promote to World Preset", List.of(id), () -> c.moveProp(id, PropScope.WORLD_PRESET, target));
     }
 
+    /** "Move to This Scene (active)" (legacy name: the old per-replay scope). */
     public boolean moveToReplay(String id) {
-        ClientSceneController c = requireScene();
-        return transact("Move Scope", List.of(id), () -> c.moveProp(id, null));
+        return moveToThisScene(id);
     }
 
+    public boolean moveToThisScene(String id) {
+        ClientSceneController c = requireScene();
+        return transact("Move to This Scene", List.of(id), () -> c.moveProp(id, PropScope.THIS_SCENE, null));
+    }
+
+    /** "Move to All Scenes (This Replay)". */
+    public boolean moveToAllScenes(String id) {
+        ClientSceneController c = requireScene();
+        return transact("Move to All Scenes", List.of(id), () -> c.moveProp(id, PropScope.ALL_SCENES, null));
+    }
+
+    /** Hides / un-hides a World Preset prop in the active Flashback scene (undoable). */
     public boolean setHiddenInReplay(String id, boolean hidden) {
         ClientSceneController c = requireScene();
-        return transact(hidden ? "Hide in Replay" : "Unhide in Replay", List.of(id),
+        return transact(hidden ? "Hide in This Scene" : "Unhide in This Scene", List.of(id),
                 () -> c.setSharedPropHidden(id, hidden));
     }
 
@@ -818,7 +1087,7 @@ public final class EditorUiController {
         if (dragSnapshot != null && !dragCancelled && dragBefore != null) {
             PropState after = capture(dragId);
             if (!sameState(dragBefore, after)) {
-                history.push(new Transaction(dragSeq, gizmoLabel(), List.of(new PropChange(dragId, dragBefore, after)),
+                history().push(new Transaction(dragSeq, gizmoLabel(), List.of(new PropChange(dragId, dragBefore, after)),
                         dragId, dragId));
             }
         }
@@ -1286,7 +1555,7 @@ public final class EditorUiController {
             return false;
         }
         Integer v = rgb == null ? null : rgb & 0xFFFFFF;
-        if (loc.sceneName() != null) {
+        if (loc.isWorldPreset()) {
             return c.setTrackColourOverride(id, v);
         }
         c.setTrackColourOverride(id, null); // a stale override would hide the prop's own colour
@@ -2025,7 +2294,7 @@ public final class EditorUiController {
                     changes.add(new PropChange(e.getKey(), e.getValue(), after));
                 }
             }
-            history.push(new Transaction(keyDragSeq, keyCountLabel("Move", keyDragRefs.size()), changes,
+            history().push(new Transaction(keyDragSeq, keyCountLabel("Move", keyDragRefs.size()), changes,
                     selectedId, selectedId));
         }
         finishKeyDrag();

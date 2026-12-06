@@ -111,7 +111,8 @@ class GltfJsonTest {
         String json = GltfJson.toJson(s);
         ReplayGltfState back = GltfJson.readReplay(json);
 
-        assertEquals(1, back.schemaVersion);
+        assertEquals(GltfJson.CURRENT_SCHEMA_VERSION, back.schemaVersion);
+        assertEquals(2, back.loadedSchemaVersion, "written as schema 2");
         assertEquals(UUID_A, back.replayUuid);
         assertEquals(List.of("Monde_1"), back.linkedScenes);
         assertEquals(List.of("shared-1"), back.hiddenSharedPropIds);
@@ -152,12 +153,12 @@ class GltfJsonTest {
         ReplayGltfState s = new ReplayGltfState(UUID_A);
         s.props.add(fullProp("p1"));
         String json = GltfJson.toJson(s);
-        assertTrue(json.contains("\n  \"schemaVersion\": 1"), json);
+        assertTrue(json.contains("\n  \"schemaVersion\": 2"), json);
         assertTrue(json.contains("<\\\"&'>"), "html escaping must be disabled: " + json);
         assertFalse(json.startsWith("﻿"));
 
         JsonObject root = JsonParser.parseString(json).getAsJsonObject();
-        assertEquals(1, root.get("schemaVersion").getAsInt());
+        assertEquals(2, root.get("schemaVersion").getAsInt());
         JsonObject p = root.getAsJsonArray("props").get(0).getAsJsonObject();
         JsonArray pos = p.getAsJsonArray("position");
         assertEquals(3, pos.size());
@@ -204,7 +205,8 @@ class GltfJsonTest {
                 }
                 """.formatted(UUID_A);
         ReplayGltfState s = GltfJson.readReplay(json);
-        assertEquals(1, s.schemaVersion);
+        assertEquals(GltfJson.CURRENT_SCHEMA_VERSION, s.schemaVersion);
+        assertEquals(1, s.loadedSchemaVersion, "schema 1 document");
         assertNotNull(s.linkedScenes);
         assertTrue(s.linkedScenes.isEmpty());
         assertNotNull(s.hiddenSharedPropIds);
@@ -252,9 +254,12 @@ class GltfJsonTest {
     @Test
     void futureSchemaVersionRejected() {
         GltfJsonException e = assertThrows(GltfJsonException.class,
-                () -> GltfJson.readReplay("{\"schemaVersion\": 2, \"props\": []}"));
-        assertTrue(e.getMessage().contains("schemaVersion 2"), e.getMessage());
-        assertThrows(GltfJsonException.class, () -> GltfJson.readScene("{\"schemaVersion\": 2}"));
+                () -> GltfJson.readReplay("{\"schemaVersion\": 3, \"props\": []}"));
+        assertTrue(e.getMessage().contains("schemaVersion 3"), e.getMessage());
+        assertThrows(GltfJsonException.class, () -> GltfJson.readScene("{\"schemaVersion\": 3}"));
+        assertEquals(2, GltfJson.readReplay("{\"schemaVersion\": 2}").loadedSchemaVersion, "schema 2 accepted");
+        assertEquals(1, GltfJson.readReplay("{\"schemaVersion\": 1}").loadedSchemaVersion, "schema 1 accepted");
+        assertThrows(GltfJsonException.class, () -> GltfJson.readReplay("{\"schemaVersion\": 0}"));
         assertThrows(GltfJsonException.class, () -> GltfJson.readScene("{\"schemaVersion\": \"one\"}"));
         assertThrows(GltfJsonException.class, () -> GltfJson.readScene("{\"schemaVersion\": 0}"));
     }

@@ -16,6 +16,7 @@ import com.flashbackgltf.client.scene.ClientSceneController.PropLocation;
 import com.flashbackgltf.client.scene.ReplayEnvironment;
 import com.flashbackgltf.core.asset.AssetTestSupport;
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.SceneTestSupport;
 import com.flashbackgltf.core.persistence.ReplayGltfState;
 import com.flashbackgltf.core.persistence.SceneGltfState;
 import com.flashbackgltf.core.persistence.SidecarStore;
@@ -112,13 +113,14 @@ class EditorUiControllerTest {
         String shared = ui.addProp(CAM, "monde", new Vector3d(5, 64, 5));
         assertEquals("monde", scene.findProp(shared).sceneName());
         assertTrue(scene.getReplayState().linkedScenes.contains("monde"), "scene auto-linked");
-        assertEquals(List.of("[Scene: monde]", "[Per-Replay]"),
+        assertEquals(List.of("[Preset: monde]", "[This Scene]"),
                 ui.entries().stream().map(EditorUiController::scopeBadge).toList());
+        assertEquals(List.of("[Preset: monde]", "[Scene: Scene 1]"), ui.entries().stream().map(ui::badgeOf).toList());
         assertThrows(IllegalArgumentException.class, () -> ui.addProp(CAM, "../bad", new Vector3d()));
 
         assertFalse(ui.isDirty(), "auto-saved immediately");
         assertEquals(0, ui.save(), "nothing left to write");
-        assertEquals(1, store.loadReplay(UUID_A).props.size());
+        assertEquals(1, SceneTestSupport.thisScene(store.loadReplay(UUID_A)).size());
         assertEquals(1, store.loadScene("monde").props.size());
         assertEquals(List.of("monde"), scene.getAvailableSceneNames());
     }
@@ -147,7 +149,7 @@ class EditorUiControllerTest {
         String id = ui.addProp(CAM, null, new Vector3d(0, 64, 0));
         assertTrue(ui.moveToScene(id, "monde"));
         assertEquals("monde", scene.findProp(id).sceneName());
-        assertTrue(scene.getReplayState().props.isEmpty());
+        assertTrue(SceneTestSupport.thisScene(scene.getReplayState()).isEmpty());
         assertEquals(1, scene.getResolvedProps().size());
 
         assertTrue(ui.setHiddenInReplay(id, true));
@@ -302,7 +304,7 @@ class EditorUiControllerTest {
 
         ui.save();
         ReplayGltfState saved = loadReplay();
-        Keyframe<Vector3f> k = saved.props.get(0).nodeRotationTracks.get("b_pitch").keyframes().get(1);
+        Keyframe<Vector3f> k = SceneTestSupport.thisScene(saved).get(0).nodeRotationTracks.get("b_pitch").keyframes().get(1);
         assertEquals(-30f, k.value().x, 0f, "bone keys persist as Euler degrees");
     }
 
@@ -328,7 +330,7 @@ class EditorUiControllerTest {
         ui.save();
         // Out-of-band edit on disk; "Reload glTF Models" re-parses models only and keeps in-memory state.
         ReplayGltfState onDisk = loadReplay();
-        onDisk.props.get(0).name = "renamed on disk";
+        SceneTestSupport.thisScene(onDisk).get(0).name = "renamed on disk";
         store.saveReplay(onDisk);
         ui.select(id);
         ui.reloadModels();
@@ -347,8 +349,8 @@ class EditorUiControllerTest {
         scene.clientTick(); // closeReplay -> saveAllDirty before clearing
         assertNull(ui.selectedId(), "selection cleared on replay switch");
         assertFalse(ui.isDragging());
-        assertEquals(1, loadReplay().props.size(), "auto-saved on switch");
-        assertEquals(3.0, loadReplay().props.get(0).position.x, 0.0, "mid-drag state flushed on switch");
+        assertEquals(1, SceneTestSupport.thisScene(loadReplay()).size(), "auto-saved on switch");
+        assertEquals(3.0, SceneTestSupport.thisScene(loadReplay()).get(0).position.x, 0.0, "mid-drag state flushed on switch");
         assertNull(scene.findProp(id));
         SceneGltfState none = scene.getSceneState("monde");
         assertSame(none, scene.getSceneState("monde"));
@@ -386,7 +388,7 @@ class EditorUiControllerTest {
         assertTrue(ui.setTrackColour(id, 0x12345678));
         assertEquals(0x345678, prop(id).trackColour, "masked to 0xRRGGBB");
         assertTrue(ui.rename(id, "  Lobby cam "));
-        assertEquals("Lobby cam", loadReplay().props.get(0).name);
+        assertEquals("Lobby cam", SceneTestSupport.thisScene(loadReplay()).get(0).name);
     }
 
     @Test
@@ -407,9 +409,9 @@ class EditorUiControllerTest {
         List<TimelineTrackModel.RowKey> merged = TimelineTrackModel.keysOf(row(TimelineTrackModel.RowKind.PROP, id, null), prop(id));
         assertEquals(List.of(20, 30, 40), merged.stream().map(TimelineTrackModel.RowKey::tick).toList());
         ReplayGltfState saved = loadReplay();
-        assertEquals(1, saved.props.get(0).transformKeyframes.size(), "every key add is auto-saved");
-        assertEquals(1, saved.props.get(0).visibilityKeyframes.size());
-        assertEquals(1, saved.props.get(0).nodeRotationTracks.get("b_yaw").keyframes().size());
+        assertEquals(1, SceneTestSupport.thisScene(saved).get(0).transformKeyframes.size(), "every key add is auto-saved");
+        assertEquals(1, SceneTestSupport.thisScene(saved).get(0).visibilityKeyframes.size());
+        assertEquals(1, SceneTestSupport.thisScene(saved).get(0).nodeRotationTracks.get("b_yaw").keyframes().size());
     }
 
     @Test
@@ -432,10 +434,10 @@ class EditorUiControllerTest {
         assertEquals(w0, scene.diskWrites(), "no disk I/O mid-drag");
         assertEquals(List.of(30.0, 50.0), prop(id).transformKeyframes.stream().map(TransformKeyframe::tick).toList());
         assertEquals(30.0, prop(id).nodeRotationTracks.get("b_yaw").keyframes().get(0).tick(), 0.0, "moved together");
-        assertEquals(10.0, loadReplay().props.get(0).transformKeyframes.get(0).tick(), 0.0, "disk unchanged mid-drag");
+        assertEquals(10.0, SceneTestSupport.thisScene(loadReplay()).get(0).transformKeyframes.get(0).tick(), 0.0, "disk unchanged mid-drag");
         ui.endKeyDrag();
         assertEquals(w0 + 1, scene.diskWrites(), "single flush on release");
-        assertEquals(30.0, loadReplay().props.get(0).transformKeyframes.get(0).tick(), 0.0);
+        assertEquals(30.0, SceneTestSupport.thisScene(loadReplay()).get(0).transformKeyframes.get(0).tick(), 0.0);
         assertTrue(ui.selectedKeys().contains(ref(id, TimelineTrackModel.Channel.TRANSFORM, null, 30)), "selection follows");
         assertTrue(ui.undo());
         assertEquals(10.0, prop(id).transformKeyframes.get(0).tick(), 0.0, "a whole drag is one undo step");
@@ -460,7 +462,7 @@ class EditorUiControllerTest {
         ui.cancelKeyDrag();
         assertFalse(ui.isKeyDragging());
         assertEquals(0.0, prop(id).transformKeyframes.get(0).tick(), 0.0);
-        assertEquals(0.0, loadReplay().props.get(0).transformKeyframes.get(0).tick(), 0.0);
+        assertEquals(0.0, SceneTestSupport.thisScene(loadReplay()).get(0).transformKeyframes.get(0).tick(), 0.0);
         assertTrue(ui.selectedKeys().contains(ref(id, TimelineTrackModel.Channel.TRANSFORM, null, 0)));
         assertTrue(scene.diskWrites() <= w1 + 1, "at most one write for the cancel");
     }
@@ -488,7 +490,7 @@ class EditorUiControllerTest {
         assertEquals(InterpolationMode.SMOOTH, ui.transformKeyAt(id, 20).interpolation());
         assertEquals(InterpolationMode.LINEAR, ui.transformKeyAt(id, 0).interpolation(), "unselected untouched");
         assertEquals(InterpolationMode.SMOOTH, prop(id).nodeRotationTracks.get("b_pitch").keyframes().get(0).interpolation());
-        assertEquals(InterpolationMode.SMOOTH, loadReplay().props.get(0).transformKeyframes.get(1).interpolation(), "saved");
+        assertEquals(InterpolationMode.SMOOTH, SceneTestSupport.thisScene(loadReplay()).get(0).transformKeyframes.get(1).interpolation(), "saved");
 
         // popup "Tick" field moves the keys
         assertTrue(ui.setKeysTick(List.of(ref(id, TimelineTrackModel.Channel.TRANSFORM, null, 60)), 70, 1000));
@@ -506,7 +508,7 @@ class EditorUiControllerTest {
         assertTrue(prop(id).visibilityKeyframes.isEmpty());
         assertFalse(prop(id).nodeRotationTracks.containsKey("b_pitch"), "emptied bone track removed");
         assertEquals(depth + 1, ui.undoDepth(), "one undo step per prop");
-        assertTrue(loadReplay().props.get(0).visibilityKeyframes.isEmpty(), "delete auto-saved");
+        assertTrue(SceneTestSupport.thisScene(loadReplay()).get(0).visibilityKeyframes.isEmpty(), "delete auto-saved");
         assertTrue(ui.undo());
         assertEquals(1, prop(id).visibilityKeyframes.size(), "undo restores deleted keys");
 
@@ -544,12 +546,12 @@ class EditorUiControllerTest {
         assertEquals(w0, scene.diskWrites(), "gizmo drag: no writes");
         ui.endDrag();
         assertEquals(w0 + 1, scene.diskWrites(), "gizmo drag: one write at release");
-        assertEquals(10.0, loadReplay().props.get(0).position.x, 0.0);
+        assertEquals(10.0, SceneTestSupport.thisScene(loadReplay()).get(0).position.x, 0.0);
 
         ui.beginDrag();
         ui.applyTransform(id, new Vector3d(-50, 64, 0), new Quaternionf(), new Vector3f(1), 0);
         assertTrue(ui.cancelDrag(), "Esc");
-        assertEquals(10.0, loadReplay().props.get(0).position.x, 0.0, "restored state saved");
+        assertEquals(10.0, SceneTestSupport.thisScene(loadReplay()).get(0).position.x, 0.0, "restored state saved");
         ui.endDrag();
         assertFalse(scene.isSaveDeferred());
 
@@ -567,7 +569,7 @@ class EditorUiControllerTest {
         ui.endFieldEditIfIdle(false);
         assertFalse(ui.isFieldEditing());
         assertEquals(w1 + 1, scene.diskWrites(), "field drag: one write when released");
-        assertEquals(3.5f, loadReplay().props.get(0).emissiveStrength, 0f);
+        assertEquals(3.5f, SceneTestSupport.thisScene(loadReplay()).get(0).emissiveStrength, 0f);
         assertEquals(depth + 1, ui.undoDepth(), "one undo step per field drag");
     }
 

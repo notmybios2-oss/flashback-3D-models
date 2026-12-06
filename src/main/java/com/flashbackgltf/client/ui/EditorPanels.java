@@ -5,6 +5,8 @@ import com.flashbackgltf.client.scene.ClientSceneController.PropLocation;
 import com.flashbackgltf.core.asset.GltfAsset;
 import com.flashbackgltf.core.persistence.LightingMode;
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.PropScope;
+import com.flashbackgltf.core.persistence.SceneBucket;
 import com.flashbackgltf.core.persistence.SidecarStore;
 import com.flashbackgltf.core.persistence.TextureFilter;
 import com.flashbackgltf.core.timeline.PlayMode;
@@ -61,7 +63,8 @@ final class EditorPanels {
     private int modelIndex = -1;
     private final ImString addName = new ImString(128);
     private final ImString modelFilter = new ImString(128);
-    private boolean sharedScope;
+    /** Target scope of the Add 3D Object dialog (default: This Scene). */
+    private PropScope addScope = PropScope.THIS_SCENE;
     private final ImString sceneName = new ImString("world", 64);
     private boolean placeAtCameraFront;
 
@@ -135,7 +138,7 @@ final class EditorPanels {
     // ------------------------------------------------------------------ add modal
 
     private String chosenScene() {
-        if (!sharedScope) {
+        if (addScope != PropScope.WORLD_PRESET) {
             return null;
         }
         String s = sceneName.get().trim();
@@ -196,18 +199,28 @@ final class EditorPanels {
             }
             ImGui.inputText("Name", addName);
 
-            ImGui.text("Scope:");
-            ImGui.sameLine();
-            if (ImGui.radioButton("This Replay", !sharedScope)) {
-                sharedScope = false;
+            ImGui.text("Add to:");
+            if (ImGui.radioButton("This Scene (\"" + c.activeSceneName() + "\")", addScope == PropScope.THIS_SCENE)) {
+                addScope = PropScope.THIS_SCENE;
             }
             ImGui.sameLine();
-            if (ImGui.radioButton("Shared Scene (Cross-Replay)", sharedScope)) {
-                sharedScope = true;
+            ImGui.textDisabled("[Default]");
+            if (ImGui.radioButton(PropScope.ALL_SCENES.label(), addScope == PropScope.ALL_SCENES)) {
+                addScope = PropScope.ALL_SCENES;
             }
-            if (sharedScope) {
-                ImGui.inputText("Scene name", sceneName);
-                if (!scenes.isEmpty() && ImGui.beginCombo("Existing scenes", sceneName.get())) {
+            if (ImGui.radioButton(PropScope.WORLD_PRESET.label(), addScope == PropScope.WORLD_PRESET)) {
+                addScope = PropScope.WORLD_PRESET;
+            }
+            if (addScope == PropScope.THIS_SCENE) {
+                ImGui.textWrapped("Only Flashback scene '" + c.activeSceneName()
+                        + "' shows this object (switch scenes in the timeline's scene selector).");
+                renderCopyFromSceneShortcut();
+            } else if (addScope == PropScope.ALL_SCENES) {
+                ImGui.textWrapped("Every Flashback scene of this replay shows this object (static set dressing).");
+            }
+            if (addScope == PropScope.WORLD_PRESET) {
+                ImGui.inputText("Preset name", sceneName);
+                if (!scenes.isEmpty() && ImGui.beginCombo("Existing presets", sceneName.get())) {
                     try {
                         for (String s : scenes) {
                             if (ImGui.selectable(s, s.equals(sceneName.get()))) {
@@ -219,9 +232,9 @@ final class EditorPanels {
                     }
                 }
                 if (chosenScene() == null) {
-                    ImGui.textWrapped("Invalid scene name (letters, digits, '_', '-', '.').");
+                    ImGui.textWrapped("Invalid preset name (letters, digits, '_', '-', '.').");
                 } else if (!scenes.contains(chosenScene())) {
-                    ImGui.textWrapped("A new shared scene file gltf_scenes/" + chosenScene()
+                    ImGui.textWrapped("A new World Preset file gltf_scenes/" + chosenScene()
                             + ".json will be created and linked to this replay.");
                 } else {
                     ImGui.textWrapped("Every replay linked to '" + chosenScene() + "' shows this object.");
@@ -238,15 +251,16 @@ final class EditorPanels {
                 placeAtCameraFront = true;
             }
             ImGui.separator();
-            boolean ready = modelIndex >= 0 && modelIndex < models.size() && (!sharedScope || chosenScene() != null);
+            boolean ready = modelIndex >= 0 && modelIndex < models.size()
+                    && (addScope != PropScope.WORLD_PRESET || chosenScene() != null);
             ImGui.beginDisabled(!ready);
             try {
                 if (ImGui.button("Create")) {
                     String model = models.get(modelIndex);
                     if (placeAtCameraFront) {
-                        ctl.addProp(model, chosenScene(), LiveEditorContext.cameraFront(), addName.get());
+                        ctl.addProp(model, addScope, chosenScene(), LiveEditorContext.cameraFront(), addName.get());
                     } else {
-                        ctl.armPlacement(model, chosenScene(), addName.get());
+                        ctl.armPlacement(model, addScope, chosenScene(), addName.get());
                     }
                     ImGui.closeCurrentPopup();
                 }
@@ -319,16 +333,34 @@ final class EditorPanels {
         }
     }
 
+    /** Empty active scene + props in other scenes: offer "Copy 3D Objects from Scene" right here. */
+    private void renderCopyFromSceneShortcut() {
+        if (ctl.thisSceneCount() > 0) {
+            return;
+        }
+        List<SceneBucket> sources = ctl.copySources();
+        if (sources.isEmpty()) {
+            return;
+        }
+        ImGui.textDisabled("This scene has no 3D objects yet. Copy 3D Objects from Scene:");
+        for (SceneBucket b : sources) {
+            ImGui.sameLine();
+            if (ImGui.smallButton(b.nameHint + " (" + b.props.size() + ")##copyFrom" + b.index)) {
+                ctl.copyPropsFromScene(b.index);
+            }
+        }
+    }
+
     private void renderObjectSelector() {
         List<PropLocation> entries = ctl.entries();
         PropLocation sel = ctl.selected();
         String preview = sel == null ? "(none)" : EditorUiController.displayName(sel.prop()) + " "
-                + EditorUiController.scopeBadge(sel);
+                + ctl.badgeOf(sel);
         if (ImGui.beginCombo("Object", preview)) {
             try {
                 for (PropLocation loc : entries) {
                     PropDefinition p = loc.prop();
-                    if (ImGui.selectable(EditorUiController.displayName(p) + " " + EditorUiController.scopeBadge(loc)
+                    if (ImGui.selectable(EditorUiController.displayName(p) + " " + ctl.badgeOf(loc)
                             + "##" + p.id, sel != null && p.id.equals(sel.prop().id))) {
                         ctl.select(p.id);
                     }
@@ -411,7 +443,7 @@ final class EditorPanels {
             String n = nameEdit.get();
             ctl.edit(id, x -> x.name = n);
         }
-        ImGui.textWrapped("Model: " + p.assetPath + "  " + EditorUiController.scopeBadge(loc));
+        ImGui.textWrapped("Model: " + p.assetPath + "  " + ctl.badgeOf(loc));
         String err = c.getPropLoadError(id);
         if (err != null) {
             ImGui.textColored(1f, 0.45f, 0.45f, 1f, "[!] Load error: " + err);
@@ -722,22 +754,41 @@ final class EditorPanels {
 
     private void renderScopeActions(ClientSceneController c, PropLocation loc) {
         String id = loc.prop().id;
-        ImGui.textWrapped(loc.sceneName() == null
-                ? "This Replay: stored in gltf_states/<replay>.json, visible only in this replay."
-                : "Shared Scene '" + loc.sceneName() + "': stored in gltf_scenes/" + loc.sceneName()
-                        + ".json, visible in every replay linked to it (multi-POV).");
+        String active = c.activeSceneName();
+        ImGui.textWrapped(switch (loc.scope()) {
+            case THIS_SCENE -> "This Scene (" + active + "): stored in gltf_states/<replay>.json, visible only in"
+                    + " Flashback scene '" + active + "'.";
+            case ALL_SCENES -> "All Scenes (This Replay): stored in gltf_states/<replay>.json, visible in every"
+                    + " Flashback scene of this replay.";
+            case WORLD_PRESET -> "World Preset '" + loc.sceneName() + "' (Cross-Replay): stored in gltf_scenes/"
+                    + loc.sceneName() + ".json, visible in every replay linked to it (multi-POV).";
+        });
         if (ImGui.button("Duplicate")) {
             ctl.duplicate(id, LiveEditorContext.cameraPose());
             return;
         }
-        if (loc.sceneName() == null) {
+        if (loc.scope() != PropScope.THIS_SCENE) {
+            ImGui.sameLine();
+            if (ImGui.button("Move to This Scene (" + active + ")")) {
+                ctl.moveToThisScene(id);
+                return;
+            }
+        }
+        if (loc.scope() != PropScope.ALL_SCENES) {
+            ImGui.sameLine();
+            if (ImGui.button("Move to All Scenes (This Replay)")) {
+                ctl.moveToAllScenes(id);
+                return;
+            }
+        }
+        if (loc.scope() != PropScope.WORLD_PRESET) {
             ImGui.setNextItemWidth(140);
             ImGui.inputText("##moveScene", moveScene);
             ImGui.sameLine();
             boolean valid = SidecarStore.isValidSceneName(moveScene.get().trim());
             ImGui.beginDisabled(!valid);
             try {
-                if (ImGui.button("Move to Shared Scene")) {
+                if (ImGui.button("Promote to World Preset")) {
                     ctl.moveToScene(id, moveScene.get().trim());
                     return;
                 }
@@ -746,16 +797,11 @@ final class EditorPanels {
             }
             deleteButton(id, "Delete");
         } else {
-            if (ImGui.button("Move to This Replay")) {
-                ctl.moveToReplay(id);
-                return;
-            }
-            ImGui.sameLine();
             boolean hidden = c.isSharedPropHidden(id);
-            if (ImGui.button(hidden ? "Unhide in This Replay" : "Hide in This Replay")) {
+            if (ImGui.button(hidden ? "Unhide in This Scene" : "Hide in This Scene")) {
                 ctl.setHiddenInReplay(id, !hidden);
             }
-            deleteButton(id, "Delete from Shared Scene");
+            deleteButton(id, "Delete from World Preset");
         }
     }
 

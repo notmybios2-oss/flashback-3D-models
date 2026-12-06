@@ -128,9 +128,9 @@ class EditorUiControllerHistoryTest {
     void scopeMoveAndHideInReplayAreSingleUndoableSteps() {
         String id = ui.addProp(CAM, null, new Vector3d());
         assertTrue(ui.moveToScene(id, "world"));
-        assertEquals("Move Scope", ui.undoLabel());
+        assertEquals("Promote to World Preset", ui.undoLabel());
         assertTrue(ui.setHiddenInReplay(id, true));
-        assertEquals("Hide in Replay", ui.undoLabel());
+        assertEquals("Hide in This Scene", ui.undoLabel());
 
         assertTrue(ui.undo());
         assertFalse(scene.isSharedPropHidden(id));

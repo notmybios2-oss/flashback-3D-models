@@ -195,9 +195,9 @@ class SidecarStoreTest {
         SidecarStore store = new SidecarStore(dir);
         Path p = store.replayPath(UUID_A);
         Files.createDirectories(p.getParent());
-        Files.writeString(p, "{\"schemaVersion\": 2}");
+        Files.writeString(p, "{\"schemaVersion\": 3}");
         assertThrows(GltfJsonException.class, () -> store.loadReplay(UUID_A));
-        assertEquals("{\"schemaVersion\": 2}", Files.readString(p));
+        assertEquals("{\"schemaVersion\": 3}", Files.readString(p));
     }
 
     @Test

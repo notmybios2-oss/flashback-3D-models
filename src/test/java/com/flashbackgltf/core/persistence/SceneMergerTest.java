@@ -57,7 +57,7 @@ class SceneMergerTest {
         List<String> warnings = new ArrayList<>();
         List<ResolvedProp> out = SceneMerger.resolve(r, scenes::get, warnings);
 
-        assertEquals(List.of("SHARED:A:a1", "SHARED:A:dup", "SHARED:B:b1", "REPLAY:-:r1", "REPLAY:-:over"),
+        assertEquals(List.of("WORLD_PRESET:A:a1", "WORLD_PRESET:A:dup", "WORLD_PRESET:B:b1", "THIS_SCENE:-:r1", "THIS_SCENE:-:over"),
                 describe(out));
         assertSame(a1, out.get(0).prop());
         assertSame(over, out.get(4).prop());
@@ -88,15 +88,15 @@ class SceneMergerTest {
         r.props.add(prop("r", true));
         List<String> warnings = new ArrayList<>();
         List<ResolvedProp> out = SceneMerger.resolve(r, loader, warnings::add);
-        assertEquals(List.of("REPLAY:-:r"), describe(out));
+        assertEquals(List.of("THIS_SCENE:-:r"), describe(out));
         assertEquals(4, warnings.size(), warnings.toString());
     }
 
     @Test
     void resolvedPropValidatesScope() {
         PropDefinition p = prop("p", true);
-        assertThrows(IllegalArgumentException.class, () -> new ResolvedProp(p, ResolvedProp.Scope.SHARED, null));
-        assertThrows(IllegalArgumentException.class, () -> new ResolvedProp(p, ResolvedProp.Scope.REPLAY, "A"));
+        assertThrows(IllegalArgumentException.class, () -> new ResolvedProp(p, com.flashbackgltf.core.persistence.PropScope.WORLD_PRESET, null));
+        assertThrows(IllegalArgumentException.class, () -> new ResolvedProp(p, com.flashbackgltf.core.persistence.PropScope.THIS_SCENE, "A"));
     }
 
     @Test
@@ -108,7 +108,7 @@ class SceneMergerTest {
         store.saveReplay(r);
         List<String> warnings = new ArrayList<>();
         List<ResolvedProp> out = SceneMerger.resolve(store.loadReplay(UUID_A), SceneMerger.loaderFor(store), warnings);
-        assertEquals(List.of("SHARED:Monde_1:s"), describe(out));
+        assertEquals(List.of("WORLD_PRESET:Monde_1:s"), describe(out));
         assertEquals(1, warnings.size());
     }
 }

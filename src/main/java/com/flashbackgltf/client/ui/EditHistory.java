@@ -1,6 +1,7 @@
 package com.flashbackgltf.client.ui;
 
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.PropScope;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
@@ -12,6 +13,10 @@ import java.util.Objects;
  * every prop it touched, so add / delete / duplicate / scope moves / per-replay hide and multi-prop
  * keyframe edits undo and redo in a single atomic step. A new forward transaction clears the redo
  * stack; at most {@link #MAX} transactions are kept (oldest dropped first).
+ *
+ * <p>One instance per Flashback scene (M9, keyed by the scene object in {@code EditorUiController}),
+ * mirroring Flashback's per-{@code EditorScene} history: Ctrl+Z in one scene never undoes another
+ * scene's edits.
  */
 public final class EditHistory {
 
@@ -23,13 +28,33 @@ public final class EditHistory {
      * Full editor-visible state of one prop id. {@code prop == null} means "does not exist".
      * {@code prop} is a private deep copy and must never be handed out for mutation.
      */
-    public record PropState(PropDefinition prop, String sceneName, boolean hiddenInReplay, boolean expanded,
-            Integer trackColourOverride) {
-        public static final PropState ABSENT = new PropState(null, null, false, false, null);
+    public record PropState(PropDefinition prop, PropScope scope, String sceneName, boolean hiddenInReplay,
+            boolean expanded, Integer trackColourOverride) {
+        public static final PropState ABSENT = new PropState(null, PropScope.THIS_SCENE, null, false, false, null);
+
+        public PropState {
+            scope = scope == null ? (sceneName == null ? PropScope.THIS_SCENE : PropScope.WORLD_PRESET) : scope;
+        }
+
+        /** Legacy shape: {@code sceneName == null} = This Scene, otherwise a World Preset. */
+        public PropState(PropDefinition prop, String sceneName, boolean hiddenInReplay, boolean expanded,
+                Integer trackColourOverride) {
+            this(prop, null, sceneName, hiddenInReplay, expanded, trackColourOverride);
+        }
 
         public boolean exists() {
             return prop != null;
         }
+    }
+
+    /**
+     * Non-prop part of a transaction (e.g. a deleted-scene trash entry consumed by a restore). Undo runs
+     * it after the prop changes were reverted; redo runs it before they are re-applied.
+     */
+    public interface Effect {
+        void undo();
+
+        void redo();
     }
 
     /** Before / after state of one prop id inside a transaction. */
@@ -43,10 +68,15 @@ public final class EditHistory {
 
     /** One atomic, labelled step. {@code seq} comes from {@link HistorySeq}. */
     public record Transaction(long seq, String label, List<PropChange> changes, String selectionBefore,
-            String selectionAfter) {
+            String selectionAfter, Effect effect) {
         public Transaction {
             Objects.requireNonNull(label, "label");
             changes = List.copyOf(changes);
+        }
+
+        public Transaction(long seq, String label, List<PropChange> changes, String selectionBefore,
+                String selectionAfter) {
+            this(seq, label, changes, selectionBefore, selectionAfter, null);
         }
     }
 

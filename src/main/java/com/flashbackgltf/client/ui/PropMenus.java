@@ -5,6 +5,7 @@ import com.flashbackgltf.client.scene.ClientSceneController.PropLocation;
 import com.flashbackgltf.core.asset.GltfAsset;
 import com.flashbackgltf.core.math.Bounds3d;
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.PropScope;
 import com.flashbackgltf.core.persistence.SidecarStore;
 import com.flashbackgltf.core.timeline.InterpolationMode;
 import com.flashbackgltf.core.timeline.PlayMode;
@@ -61,7 +62,7 @@ final class PropMenus {
     void renderHeader(PropLocation loc) {
         ImGui.text(EditorUiController.displayName(loc.prop()));
         ImGui.sameLine();
-        ImGui.textDisabled(EditorUiController.scopeBadge(loc));
+        ImGui.textDisabled(ctl.badgeOf(loc));
         ImGui.separator();
     }
 
@@ -335,17 +336,21 @@ final class PropMenus {
             if (ImGui.menuItem("Visible", "", loc.prop().visible, true)) {
                 ctl.toggleVisible(id);
             }
-            if (loc.sceneName() != null && scene != null) {
+            if (loc.isWorldPreset() && scene != null) {
                 boolean hidden = scene.isSharedPropHidden(id);
-                if (ImGui.menuItem("Hide in This Replay", "", hidden, true)) {
+                if (ImGui.menuItem("Hide in This Scene", "", hidden, true)) {
                     ctl.setHiddenInReplay(id, !hidden);
                 }
             }
             ImGui.separator();
-            renderMoveScope(loc, scene);
-            if (loc.sceneName() != null && ImGui.menuItem("Move to Per-Replay")) {
-                ctl.moveToReplay(id);
+            if (loc.scope() != PropScope.THIS_SCENE
+                    && ImGui.menuItem("Move to This Scene (" + ctl.activeSceneName() + ")")) {
+                ctl.moveToThisScene(id);
             }
+            if (loc.scope() != PropScope.ALL_SCENES && ImGui.menuItem("Move to All Scenes (This Replay)")) {
+                ctl.moveToAllScenes(id);
+            }
+            renderMoveScope(loc, scene);
             ImGui.separator();
             renderRename(loc);
             if (ImGui.menuItem("Open Properties...")) {
@@ -358,14 +363,14 @@ final class PropMenus {
     }
 
     void renderMoveScope(PropLocation loc, ClientSceneController scene) {
-        if (!ImGui.beginMenu("Move to Shared Scene...")) {
+        if (!ImGui.beginMenu("Promote to World Preset...")) {
             return;
         }
         try {
             String id = loc.prop().id;
             if (scene != null) {
                 for (String s : scene.getAvailableSceneNames()) {
-                    if (!s.equals(loc.sceneName()) && ImGui.menuItem("Scene: " + s)) {
+                    if (!s.equals(loc.sceneName()) && ImGui.menuItem("Preset: " + s)) {
                         ctl.moveToScene(id, s);
                     }
                 }
@@ -424,7 +429,7 @@ final class PropMenus {
             ctl.select(id);
             panels.openProperties();
         }
-        if (ImGui.menuItem(loc.sceneName() == null ? "Delete Prop" : "Delete Prop (Shared Scene)", "", false, true)) {
+        if (ImGui.menuItem(loc.isWorldPreset() ? "Delete Prop (World Preset)" : "Delete Prop", "", false, true)) {
             ctl.delete(id);
             ImGui.closeCurrentPopup();
         }

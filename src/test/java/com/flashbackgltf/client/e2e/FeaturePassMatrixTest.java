@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.flashbackgltf.client.scene.AssetLifecycleListener;
 import com.flashbackgltf.client.scene.ClientSceneController;
 import com.flashbackgltf.client.scene.ReplayEnvironment;
+import com.flashbackgltf.client.scene.SimulatedReplayEnvironment;
 import com.flashbackgltf.client.ui.CameraAlignment;
 import com.flashbackgltf.client.ui.CameraPose;
 import com.flashbackgltf.client.ui.EditHistory;
@@ -31,6 +32,8 @@ import com.flashbackgltf.core.asset.AssetTestSupport;
 import com.flashbackgltf.core.math.Bounds3d;
 import com.flashbackgltf.core.math.Bounds3f;
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.PropScope;
+import com.flashbackgltf.core.persistence.SceneTestSupport;
 import com.flashbackgltf.core.persistence.ReplayGltfState;
 import com.flashbackgltf.core.persistence.SidecarStore;
 import com.flashbackgltf.core.runtime.PosedInstance;
@@ -539,7 +542,7 @@ class FeaturePassMatrixTest {
                 labels.add(ui.undoLabel());
                 assertTrue(ui.undo());
             }
-            assertEquals(List.of("Delete Prop", "Move Prop", "Hide in Replay", "Move Scope", "Duplicate Prop", "Add Prop"), labels);
+            assertEquals(List.of("Delete Prop", "Move Prop", "Hide in This Scene", "Promote to World Preset", "Duplicate Prop", "Add Prop"), labels);
             assertTrue(scene.listEditableProps().isEmpty());
             while (ui.canRedo()) {
                 assertTrue(ui.redo());
@@ -683,8 +686,8 @@ class FeaturePassMatrixTest {
             String id = ui.addProp(BOX, null, new Vector3d(1.5, 2.5, 3.5));
             SidecarStore store = new SidecarStore(dir);
             ReplayGltfState back = store.loadReplay(UUID_A);
-            assertEquals(1, back.props.size());
-            assertEquals(id, back.props.get(0).id);
+            assertEquals(1, SceneTestSupport.thisScene(back).size());
+            assertEquals(id, SceneTestSupport.thisScene(back).get(0).id);
             try (var files = Files.list(store.statesDir())) {
                 List<String> names = files.map(p -> p.getFileName().toString()).toList();
                 assertTrue(names.stream().noneMatch(n -> n.endsWith(".tmp")), names.toString());
@@ -859,6 +862,258 @@ class FeaturePassMatrixTest {
             }
             assertEquals(EditHistory.MAX, ui.undoDepth());
             return "snap 1/16, 15 deg, 1/16; history capped at " + EditHistory.MAX;
+        });
+    }
+
+    // ------------------------------------------------------------------ F23..F30 native Flashback scenes (M9)
+
+    /** Real controllers on a simulated Flashback replay with scenes (fresh data dir per check). */
+    static final class SceneFixture {
+        final SimulatedReplayEnvironment env;
+        final ClientSceneController scene;
+        final EditorUiController ui;
+
+        SceneFixture(Path root) throws IOException {
+            Path models = Files.createDirectories(root.resolve(ClientSceneController.MODELS_DIR));
+            Files.write(models.resolve(BOX), SelfTestAssets.offOriginBoxGlb());
+            env = new SimulatedReplayEnvironment(root, UUID_A);
+            scene = new ClientSceneController(env, AssetLifecycleListener.NONE);
+            scene.setClock(() -> 42L);
+            ui = new EditorUiController(() -> scene);
+            scene.clientTick();
+            assertNotNull(ui.scene());
+        }
+
+        void tick() {
+            scene.clientTick();
+        }
+
+        String add(String name) {
+            return ui.addProp(BOX, null, new Vector3d(2, 64, 2), name);
+        }
+
+        java.util.Set<String> visible() {
+            java.util.Set<String> out = new java.util.TreeSet<>();
+            scene.getResolvedProps().forEach(r -> out.add(r.prop().id));
+            return out;
+        }
+    }
+
+    SceneFixture sceneFixture(String name) throws IOException {
+        return new SceneFixture(Files.createDirectories(dir.resolve("m9-" + name)));
+    }
+
+    @Test
+    void f23DefaultPlacementTargetsThisScene() throws Exception {
+        feature("F23", "Default add / click-to-place -> This Scene (\"Scene 1\")", () -> {
+            SceneFixture f = sceneFixture("f23");
+            f.ui.armPlacement(BOX, null);
+            assertEquals(PropScope.THIS_SCENE, f.ui.placement().scope());
+            String placed = f.ui.completePlacement(new Vector3d(0, 64, 0));
+            String added = f.add("lamp");
+            for (String id : List.of(placed, added)) {
+                assertEquals(PropScope.THIS_SCENE, f.scene.findProp(id).scope());
+                assertEquals("[Scene: Scene 1]", f.ui.badgeOf(f.scene.findProp(id)));
+            }
+            assertEquals(2, f.scene.getSceneBuckets().get(0).props.size());
+            assertEquals("Scene 1", f.scene.getSceneBuckets().get(0).nameHint);
+            return "place + add -> bucket 0 'Scene 1' (2 props)";
+        });
+    }
+
+    @Test
+    void f24SceneSwitchIsolatesThisSceneProps() throws Exception {
+        feature("F24", "Scene 2 create + switch isolates This Scene; All Scenes stays", () -> {
+            SceneFixture f = sceneFixture("f24");
+            String a = f.add("A");
+            String wide = f.ui.addProp(BOX, PropScope.ALL_SCENES, null, new Vector3d(), "set");
+            f.env.createScene("Scene 2");
+            f.tick();
+            assertEquals(java.util.Set.of(wide), f.visible(), "Scene 1 prop hidden in Scene 2");
+            String b = f.add("B");
+            f.env.switchTo(0);
+            f.tick();
+            assertEquals(new java.util.TreeSet<>(List.of(a, wide)), f.visible(), "Scene 2 prop hidden in Scene 1");
+            assertNull(f.scene.findProp(b));
+            assertEquals(2, f.scene.evaluateVisibleProps().size());
+            return "Scene 1 {A, set}, Scene 2 {B, set}";
+        });
+    }
+
+    @Test
+    void f25SceneRenamePreservesProps() throws Exception {
+        feature("F25", "Rename Scene 2 -> Ending Cut keeps props", () -> {
+            SceneFixture f = sceneFixture("f25");
+            f.env.createScene("Scene 2");
+            f.tick();
+            String b = f.add("B");
+            f.env.renameCurrent("Ending Cut");
+            f.tick();
+            assertEquals("Ending Cut", f.scene.activeSceneName());
+            assertEquals("Ending Cut", f.scene.getSceneBuckets().get(1).nameHint);
+            assertEquals(java.util.Set.of(b), f.visible());
+            assertEquals("Ending Cut", new SidecarStore(f.env.dataDirectory()).loadReplay(UUID_A).sceneBuckets.get(1).nameHint);
+            return "nameHint 'Ending Cut' saved, 1 prop kept";
+        });
+    }
+
+    @Test
+    void f26DeleteForeverTrashAndRestore() throws Exception {
+        feature("F26", "Delete forever -> trashed; Restore Deleted Scene Props -> Scene 1", () -> {
+            SceneFixture f = sceneFixture("f26");
+            String a = f.add("A");
+            f.env.createScene("Ending Cut");
+            f.tick();
+            String b = f.add("B");
+            f.env.deleteCurrent();
+            f.tick();
+            assertEquals(1, f.scene.getTrashedSceneBuckets().size());
+            String notice = f.scene.lastSceneNotice();
+            assertTrue(notice.contains("Ending Cut") && notice.contains("Restore Deleted Scene Props"), notice);
+            assertEquals(List.of(b), f.ui.restoreDeletedScene(f.scene.getTrashedSceneBuckets().get(0)));
+            assertEquals("Scene 1", f.scene.activeSceneName());
+            assertEquals(new java.util.TreeSet<>(List.of(a, b)), f.visible());
+            assertTrue(f.ui.undo());
+            assertEquals(1, f.scene.getTrashedSceneBuckets().size(), "undo puts the trash entry back");
+            assertTrue(f.ui.redo());
+            return "trash 1 entry, notice shown, restored into Scene 1, undo/redo ok";
+        });
+    }
+
+    @Test
+    void f27CopyObjectsFromScene() throws Exception {
+        feature("F27", "Copy 3D Objects from Scene: new UUIDs + full keyframe tracks", () -> {
+            SceneFixture f = sceneFixture("f27");
+            String a = f.add("A");
+            assertTrue(f.ui.setTransformKeyframe(a, 0, InterpolationMode.LINEAR));
+            assertTrue(f.ui.setTransformKeyframe(a, 30, InterpolationMode.SMOOTH));
+            assertTrue(f.ui.setVisibilityKeyframe(a, 10, false));
+            f.env.createScene("Scene 2");
+            f.tick();
+            List<String> ids = f.ui.copyPropsFromScene(0);
+            assertEquals(1, ids.size());
+            assertFalse(ids.contains(a));
+            PropDefinition src = f.scene.getSceneBuckets().get(0).props.get(0);
+            PropDefinition copy = f.scene.findProp(ids.get(0)).prop();
+            assertEquals(src.transformKeyframes.size(), copy.transformKeyframes.size());
+            assertEquals(src.visibilityKeyframes.size(), copy.visibilityKeyframes.size());
+            assertEquals(1, f.ui.undoDepth(), "one undo step");
+            assertTrue(f.ui.undo());
+            assertTrue(f.visible().isEmpty());
+            return "1 prop copied, id " + ids.get(0).substring(0, 8) + "..., 2 transform + 1 visibility keys";
+        });
+    }
+
+    @Test
+    void f28PerSceneUndoAndFlashbackRecency() throws Exception {
+        feature("F28", "Per-scene Ctrl+Z + per-EditorScene Flashback recency", () -> {
+            SceneFixture f = sceneFixture("f28");
+            Object scene1 = f.env.scenes().get(0);
+            String a = f.add("A");
+            f.env.createScene("Scene 2");
+            f.tick();
+            Object scene2 = f.env.scenes().get(1);
+            String b = f.add("B");
+            f.env.switchTo(0);
+            f.tick();
+            assertEquals("Add Prop", f.ui.undoLabel());
+            assertTrue(f.ui.undo());
+            assertNull(f.scene.findProp(a), "Scene 1 add undone");
+            f.env.switchTo(1);
+            f.tick();
+            assertNotNull(f.scene.findProp(b), "Scene 2 edit survives Ctrl+Z in Scene 1");
+            assertEquals(Side.GLTF, FlashbackUndoTracker.chooseUndo(f.ui.canUndo(), f.ui.peekUndoSeq(), false, EditHistory.NONE));
+            FlashbackUndoTracker.recordFlashbackEdit(scene2, new Object(), HistorySeq.next());
+            f.env.switchTo(0);
+            f.tick();
+            assertTrue(f.ui.canRedo(), "Scene 2 native edit leaves Scene 1 redo");
+            long camera = HistorySeq.next();
+            FlashbackUndoTracker.recordFlashbackEdit(scene1, new Object(), camera);
+            assertFalse(f.ui.canRedo(), "Scene 1 native edit stales Scene 1 redo");
+            assertEquals(Side.FLASHBACK, FlashbackUndoTracker.chooseUndo(f.ui.canUndo(), f.ui.peekUndoSeq(), true, camera));
+            return "independent histories; recency keyed by EditorScene";
+        });
+    }
+
+    @Test
+    void f29QueuedBatchExportPerScene() throws Exception {
+        feature("F29", "Queued batch export: job scene 0 / 1 render their props, live untouched", () -> {
+            SceneFixture f = sceneFixture("f29");
+            String a = f.add("A");
+            f.env.createScene("Scene 2");
+            f.tick();
+            String b = f.add("B");
+            var live = f.scene.getSceneBuckets();
+            int writes = f.scene.diskWrites();
+            f.env.startExport(0);
+            f.scene.evaluateVisibleProps();
+            assertEquals(java.util.Set.of(a), f.visible());
+            f.env.startExport(1);
+            f.scene.evaluateVisibleProps();
+            f.tick();
+            assertEquals(java.util.Set.of(b), f.visible());
+            assertEquals(live, f.scene.getSceneBuckets());
+            assertTrue(f.scene.getTrashedSceneBuckets().isEmpty());
+            assertEquals(writes, f.scene.diskWrites());
+            f.env.endExport();
+            f.tick();
+            assertFalse(f.scene.isExportView());
+            return "EditorState.copy() fresh scenes: 0 rebinds, 0 trash, 0 writes";
+        });
+    }
+
+    /** Compiled main classes root ({@code build/classes/java/main}). */
+    static Path mainClassesRoot() throws Exception {
+        return Path.of(EditorUiController.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+    }
+
+    /** Every String constant of every class under {@code pkgDir}. */
+    static Map<String, List<String>> stringConstants(Path pkgDir) throws IOException {
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        try (var files = Files.walk(pkgDir)) {
+            for (Path p : files.filter(x -> x.toString().endsWith(".class")).sorted().toList()) {
+                ClassModel cm = ClassFile.of().parse(Files.readAllBytes(p));
+                List<String> strings = new ArrayList<>();
+                for (var e : cm.constantPool()) {
+                    if (e instanceof java.lang.classfile.constantpool.StringEntry se) {
+                        strings.add(se.stringValue());
+                    }
+                }
+                out.put(pkgDir.relativize(p).toString().replace('\\', '/'), strings);
+            }
+        }
+        return out;
+    }
+
+    @Test
+    void f30NoSharedSceneLabelsLeft() throws Exception {
+        feature("F30", "UI strings: 0 'Shared Scene' labels, World Preset rendered", () -> {
+            Map<String, List<String>> client = stringConstants(mainClassesRoot().resolve("com/flashbackgltf/client"));
+            assertTrue(client.size() > 20, "scanned " + client.size() + " classes");
+            List<String> offenders = new ArrayList<>();
+            int worldPreset = 0;
+            for (var e : client.entrySet()) {
+                for (String str : e.getValue()) {
+                    if (str.contains("Shared Scene") || str.contains("[Shared") || str.contains("Per-Replay")) {
+                        offenders.add(e.getKey() + ": " + str);
+                    }
+                    worldPreset += str.contains("World Preset") ? 1 : 0;
+                }
+            }
+            assertEquals(List.of(), offenders);
+            assertTrue(worldPreset >= 4, "World Preset labels present: " + worldPreset);
+            String note = "headless ImGui unavailable";
+            if (HeadlessImGuiBootstrap.ensure() == null) {
+                UiHeadlessAccess access = new UiHeadlessAccess(ui);
+                access.openAddDialog();
+                HeadlessImGuiBootstrap.FrameStats add = null;
+                for (int i = 0; i < 2; i++) {
+                    add = HeadlessImGuiBootstrap.frame(() -> access.renderPanels(false));
+                }
+                assertTrue(add.valid() && add.vertices() > 0, "Add dialog with scope radios drew");
+                note = "Add dialog (This Scene / All Scenes / World Preset radios) vtx=" + add.vertices();
+            }
+            return client.size() + " client classes, 0 'Shared Scene', " + worldPreset + " 'World Preset' strings; " + note;
         });
     }
 }

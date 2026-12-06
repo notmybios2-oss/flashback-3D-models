@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.flashbackgltf.client.scene.ClientSceneControllerTest.FakeEnv;
 import com.flashbackgltf.client.scene.ClientSceneControllerTest.RecordingListener;
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.SceneTestSupport;
 import com.flashbackgltf.core.persistence.ReplayGltfState;
 import com.flashbackgltf.core.persistence.ResolvedProp;
 import com.flashbackgltf.core.persistence.SceneGltfState;
@@ -269,6 +270,6 @@ class ClientSceneControllerM6Test {
         assertEquals(1, ctl.saveAllDirty());
         assertNull(ctl.lastSaveError());
         assertFalse(ctl.isDirty());
-        assertEquals(1, store.loadReplay(UUID_A).props.size());
+        assertEquals(1, SceneTestSupport.thisScene(store.loadReplay(UUID_A)).size());
     }
 }

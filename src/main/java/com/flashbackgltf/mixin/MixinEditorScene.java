@@ -13,7 +13,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * Stamps every native Flashback edit ({@code EditorScene.push}) and undo with the shared
  * {@link HistorySeq} so Ctrl+Z / Ctrl+Y can be routed to the most recent of the glTF and Flashback
- * histories. Read-only: Flashback's history itself is never modified.
+ * histories. Stamps are kept per {@code EditorScene} (M9: per-scene undo). Read-only: Flashback's history
+ * itself is never modified.
  */
 @Mixin(value = EditorScene.class, remap = false)
 public abstract class MixinEditorScene {
@@ -21,7 +22,7 @@ public abstract class MixinEditorScene {
     @Inject(method = "push(Lcom/moulberry/flashback/state/EditorSceneHistoryEntry;)V", at = @At("TAIL"), require = 0)
     private void flashbackGltf$push(EditorSceneHistoryEntry entry, CallbackInfo ci) {
         try {
-            FlashbackUndoTracker.recordFlashbackEdit(entry, HistorySeq.next());
+            FlashbackUndoTracker.recordFlashbackEdit(this, entry, HistorySeq.next());
         } catch (RuntimeException | LinkageError e) {
             // recency bookkeeping only; Flashback's own history is unaffected
         }
@@ -33,7 +34,7 @@ public abstract class MixinEditorScene {
             EditorSceneHistoryAccessor h = (EditorSceneHistoryAccessor) (Object) ((EditorSceneAccessor) (Object) this)
                     .flashbackGltf$history();
             if (h != null && h.flashbackGltf$position() > 0) {
-                FlashbackUndoTracker.recordFlashbackUndo(HistorySeq.next());
+                FlashbackUndoTracker.recordFlashbackUndo(this, HistorySeq.next());
             }
         } catch (RuntimeException | LinkageError e) {
             // recency bookkeeping only

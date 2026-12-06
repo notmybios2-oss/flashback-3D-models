@@ -231,12 +231,11 @@ final class GltfTimelineUi {
             }
             if (hovered) {
                 ImGui.setTooltip((loadError != null ? "[!] Model failed to load:\n" + loadError + "\n\n" : "")
-                        + p.assetPath + (loc.sceneName() == null ? "\nScope: Per-Replay"
-                        : "\nScope: Shared Scene '" + loc.sceneName() + "' (cross-replay)")
+                        + p.assetPath + "\nScope: " + ctl.scopeLabel(loc)
                         + "\nClick: select + gizmo, double-click: rename, right-click: options");
             }
             String label = (loadError != null ? "[!] " : ICON_CUBE + " ") + EditorUiController.displayName(p)
-                    + (loc.sceneName() == null ? "" : " [Shared: " + loc.sceneName() + "]")
+                    + (loc.scope() == com.flashbackgltf.core.persistence.PropScope.THIS_SCENE ? "" : " " + ctl.badgeOf(loc))
                     + (hiddenHere ? " (hidden here)" : "");
             int textCol = loadError != null ? 0xFF5A5AFF : 0xFFF0F0F0; // ABGR red / light grey
             dl.pushClipRect(nameX, top - 2f, nameX + nameW, top + buttonSize + 2f, true);

@@ -10,6 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.flashbackgltf.client.scene.AssetLifecycleListener;
 import com.flashbackgltf.client.scene.ClientSceneController;
+import com.flashbackgltf.client.scene.SimulatedReplayEnvironment;
+import com.flashbackgltf.core.persistence.SidecarStore;
 import com.flashbackgltf.client.ui.EditHistory;
 import com.flashbackgltf.client.ui.EditorKeyRouter;
 import com.flashbackgltf.client.ui.EditorKeyRouter.EditorShortcut;
@@ -61,7 +63,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Contract 2: the add-on never interferes with Flashback's expected behaviour ({@code N01..N10}).
+ * Contract 2: the add-on never interferes with Flashback's expected behaviour ({@code N01..N12}).
  * Drives the REAL GLFW-time entry points of {@link GltfEditorUi} (the ones {@code MixinCustomImGuiImplGlfw}
  * calls from {@code glfwPollEvents()}), the pure {@link EditorKeyRouter}, and real native Dear ImGui with
  * no current context ({@code GImGui == NULL}) and a lethal assertion trap.
@@ -631,6 +633,143 @@ class FlashbackNonInterferenceTest {
             }
             assertTrue(r.allPassed(), r.checks().stream().filter(c -> !c.passed()).map(SelfTestSuite.Check::id).toList().toString());
             return r.passed() + "/" + r.total() + " self-test checks incl. S10 routing + S12 movement / sprint-fly";
+        });
+    }
+
+    // ------------------------------------------------------------------ N11 / N12 Flashback scenes (M9)
+
+    static final String EDITOR_STATE = "com/moulberry/flashback/state/EditorState";
+    static final Set<String> STAMPED_LOCK_API = Set.of("acquireRead", "acquireWrite", "getScenes", "getCurrentScene");
+
+    @Test
+    void n11NoStampedLockCallsAnywhere() throws Exception {
+        check("N11", "0 refs to EditorState.acquireRead/acquireWrite/getScenes/getCurrentScene", () -> {
+            Path root = FeaturePassMatrixTest.mainClassesRoot().resolve("com/flashbackgltf");
+            List<String> offenders = new ArrayList<>();
+            int classes = 0;
+            int invokes = 0;
+            boolean sceneIndexRead = false;
+            try (Stream<Path> files = Files.walk(root)) {
+                for (Path p : files.filter(x -> x.toString().endsWith(".class")).sorted().toList()) {
+                    ClassModel cm = ClassFile.of().parse(Files.readAllBytes(p));
+                    classes++;
+                    for (MethodModel mm : cm.methods()) {
+                        if (mm.code().isEmpty()) {
+                            continue;
+                        }
+                        for (CodeElement e : mm.code().get()) {
+                            String owner = null;
+                            String name = null;
+                            if (e instanceof InvokeInstruction inv) {
+                                invokes++;
+                                owner = inv.owner().asInternalName();
+                                name = inv.name().stringValue();
+                            } else if (e instanceof InvokeDynamicInstruction indy) {
+                                for (var arg : indy.bootstrapArgs()) {
+                                    if (arg instanceof DirectMethodHandleDesc h) {
+                                        String o = h.owner().descriptorString();
+                                        if (o.equals("L" + EDITOR_STATE + ";") && STAMPED_LOCK_API.contains(h.methodName())) {
+                                            offenders.add(cm.thisClass().asInternalName() + " (method ref) " + h.methodName());
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if (EDITOR_STATE.equals(owner)) {
+                                if (STAMPED_LOCK_API.contains(name)) {
+                                    offenders.add(cm.thisClass().asInternalName() + "." + mm.methodName().stringValue()
+                                            + " -> " + name);
+                                }
+                                sceneIndexRead |= name.equals("getSceneIndex");
+                            }
+                        }
+                    }
+                }
+            }
+            assertEquals(List.of(), offenders, "StampedLock is not reentrant: these calls could deadlock the client");
+            assertTrue(classes > 50, "scanned " + classes + " classes");
+            assertTrue(sceneIndexRead, "positive control: the lock-free getSceneIndex() read is found");
+            ClassModel accessor = classModel("com/flashbackgltf/mixin/EditorStateAccessor");
+            assertTrue(accessor.methods().stream().anyMatch(m -> m.methodName().stringValue().equals("flashbackGltf$getScenes")),
+                    "EditorStateAccessor present");
+            return classes + " classes / " + invokes + " invokes scanned: 0 StampedLock refs; EditorStateAccessor + getSceneIndex() used";
+        });
+    }
+
+    @Test
+    void n12SceneLifecycleNeverTouchesEditorStates() throws Exception {
+        check("N12", "Scene create/switch/rename/delete/restore + v1 migration: editor_states untouched", () -> {
+            String uuid = FeaturePassMatrixTest.UUID_A;
+            Path root = Files.createDirectories(dir.resolve("n12"));
+            Path models = Files.createDirectories(root.resolve(ClientSceneController.MODELS_DIR));
+            Files.write(models.resolve(FeaturePassMatrixTest.BOX), SelfTestAssets.offOriginBoxGlb());
+            // (a) editor_states absent: must never be created
+            SimulatedReplayEnvironment env = new SimulatedReplayEnvironment(root, uuid);
+            ClientSceneController scene = new ClientSceneController(env, AssetLifecycleListener.NONE);
+            EditorUiController ui = new EditorUiController(() -> scene);
+            scene.clientTick();
+            String a = ui.addProp(FeaturePassMatrixTest.BOX, null, new Vector3d(0, 64, 0));
+            env.createScene("Scene 2");
+            scene.clientTick();
+            ui.addProp(FeaturePassMatrixTest.BOX, null, new Vector3d(1, 64, 0));
+            env.renameCurrent("Ending Cut");
+            scene.clientTick();
+            env.deleteCurrent();
+            scene.clientTick();
+            ui.restoreDeletedScene(scene.getTrashedSceneBuckets().get(0));
+            env.startExport(0);
+            scene.evaluateVisibleProps();
+            env.endExport();
+            scene.clientTick();
+            scene.close();
+            assertFalse(Files.exists(root.resolve("editor_states")), "editor_states never created");
+
+            // (b) editor_states pre-existing + a v1 sidecar: byte-identical after migration (.v1.bak) + lifecycle
+            Path states = Files.createDirectories(root.resolve("editor_states"));
+            byte[] fb = "{\"scenes\":[{\"name\":\"Scene 1\"}],\"sceneIndex\":0}".getBytes(StandardCharsets.UTF_8);
+            Files.write(states.resolve(uuid + ".json"), fb);
+            SidecarStore store = new SidecarStore(root);
+            Files.writeString(store.replayPath(uuid), "{\"schemaVersion\": 1, \"props\": [{\"id\": \"old\", \"assetPath\": \""
+                    + FeaturePassMatrixTest.BOX + "\"}]}");
+            Files.deleteIfExists(store.replayBackupPath(uuid));
+            Map<String, String> before = tree(states);
+            SimulatedReplayEnvironment env2 = new SimulatedReplayEnvironment(root, uuid);
+            ClientSceneController scene2 = new ClientSceneController(env2, AssetLifecycleListener.NONE);
+            EditorUiController ui2 = new EditorUiController(() -> scene2);
+            scene2.clientTick();
+            assertNotNull(scene2.findProp("old"), "v1 prop migrated into Scene 1");
+            ui2.rename("old", "migrated");
+            assertTrue(Files.exists(store.replayBackupPath(uuid)), ".v1.bak written on first save");
+            env2.createScene("Scene 2");
+            scene2.clientTick();
+            env2.switchTo(0);
+            scene2.clientTick();
+            scene2.close();
+            assertEquals(before, tree(states));
+            assertArrayEquals(fb, Files.readAllBytes(states.resolve(uuid + ".json")));
+            List<String> ours = tree(root).keySet().stream()
+                    .filter(x -> !x.startsWith("editor_states/") && !x.startsWith(ClientSceneController.MODELS_DIR + "/")).toList();
+            assertTrue(ours.stream().allMatch(x -> x.startsWith("gltf_states/") || x.startsWith("gltf_scenes/")), ours.toString());
+
+            // (c) GLFW-time + movement guarantees unchanged with a multi-scene replay open
+            selectSnapshot(SELECTED);
+            int asserts = HeadlessImGuiBootstrap.assertionCount();
+            boolean[] intercepted = {false};
+            Runnable movement = () -> {
+                for (int key : new int[] {W, A, S, D, SPACE, LSHIFT, LCTRL}) {
+                    intercepted[0] |= press(key, null, true, false, false, false);
+                    release(key, null, true);
+                }
+            };
+            if (HeadlessImGuiBootstrap.ensure() == null) {
+                HeadlessImGuiBootstrap.withNullContext(movement);
+            } else {
+                movement.run();
+            }
+            assertFalse(intercepted[0], "spectator movement passes through");
+            assertEquals(asserts, HeadlessImGuiBootstrap.assertionCount(), "0 GImGui == NULL assertions");
+            return "editor_states never created (absent) / byte-identical (present); writes only " + ours
+                    + "; movement + null-context clean";
         });
     }
 }

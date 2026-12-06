@@ -134,6 +134,7 @@ class MixinBytecodeTargetTest {
             "MixinEditorScene", 2,
             "EditorSceneAccessor", 0,
             "EditorSceneHistoryAccessor", 0,
+            "EditorStateAccessor", 0,
             "MixinCustomImGuiImplGlfw", 2);
 
     @Test
@@ -141,7 +142,8 @@ class MixinBytecodeTargetTest {
         MixinConfig cfg = config();
         assertEquals("com.flashbackgltf.mixin", cfg.pkg());
         assertEquals(FlashbackGltfMixinPlugin.class.getName(), cfg.plugin());
-        assertEquals(List.of("EditorSceneAccessor", "EditorSceneHistoryAccessor", "MixinCustomImGuiImplGlfw", "MixinEditorScene",
+        assertEquals(List.of("EditorSceneAccessor", "EditorSceneHistoryAccessor", "EditorStateAccessor",
+                "MixinCustomImGuiImplGlfw", "MixinEditorScene",
                 "MixinLevelRenderer", "MixinMainMenuBar", "MixinReplayUI", "MixinShadowRenderer",
                 "MixinTimelineWindow"), cfg.mixins());
         verifiedInjectors = 0;
@@ -858,5 +860,31 @@ class MixinBytecodeTargetTest {
         assertEquals(List.of(EDITOR_SCENE), mixinTargets(find(annotations(scene), MIXIN).orElseThrow()));
         assertEquals("TAIL", atKind(anyInjector(scene, "flashbackGltf$push", INJECT)));
         assertEquals("HEAD", atKind(anyInjector(scene, "flashbackGltf$undo", INJECT)));
+    }
+
+    // ------------------------------------------------------------------ M9 Flashback scenes (lock-free)
+
+    private static final String EDITOR_STATE = "com/moulberry/flashback/state/EditorState";
+
+    @Test
+    void sceneSnapshotMembersExistAndAccessorIsLockFree() throws Exception {
+        // EditorState.scenes (private final List) + lock-free getSceneIndex(); EditorScene.name (public)
+        assertAnyField(EDITOR_STATE, "scenes", "Ljava/util/List;");
+        assertAnyField(EDITOR_STATE, "sceneIndex", "I");
+        assertMethod(EDITOR_STATE, "getSceneIndex", "()I", false);
+        assertAnyField(EDITOR_SCENE, "name", "Ljava/lang/String;");
+        assertMethod("com/moulberry/flashback/state/EditorStateManager", "getCurrent",
+                "()L" + EDITOR_STATE + ";", true);
+        assertMethod("com/moulberry/flashback/playback/ReplayServer", "getEditorState", "()L" + EDITOR_STATE + ";", false);
+        assertMethod("com/moulberry/flashback/Flashback", "isExporting", "()Z", true);
+        // the StampedLock entry points we must never call still exist (so the zero-reference scan is meaningful)
+        assertMethod(EDITOR_STATE, "acquireRead", "()J", false);
+        assertMethod(EDITOR_STATE, "acquireWrite", "()J", false);
+        assertMethod(EDITOR_STATE, "getScenes", "(J)Ljava/util/List;", false);
+        assertMethod(EDITOR_STATE, "getCurrentScene", "(J)L" + EDITOR_SCENE + ";", false);
+
+        ClassModel accessor = classModel("com/flashbackgltf/mixin/EditorStateAccessor");
+        assertEquals(List.of(EDITOR_STATE), mixinTargets(find(annotations(accessor), MIXIN).orElseThrow()));
+        assertTrue(FlashbackGltfMixinPlugin.EDITOR_SCENE_MIXINS.contains("com.flashbackgltf.mixin.EditorStateAccessor"));
     }
 }

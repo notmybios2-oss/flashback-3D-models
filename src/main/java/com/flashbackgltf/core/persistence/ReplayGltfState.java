@@ -10,16 +10,37 @@ import java.util.Set;
 /**
  * Per-replay sidecar state stored at {@code <flashbackDataDir>/gltf_states/<replayUuid>.json}.
  * Mutable POJO (de)serialized by {@link GltfJson}; all collections default to non-null.
+ *
+ * <p>Schema 2 splits the replay's props into three scopes ({@link PropScope}): one
+ * {@link SceneBucket} per Flashback scene ({@link #sceneBuckets}), {@link #replayWideProps} shown in
+ * every scene, and linked World Presets ({@link #linkedScenes}, JSON key kept for compatibility).
+ * Schema 1 files keep their flat {@link #props}; {@link SceneBuckets#migrateIfNeeded} moves them
+ * into the bucket of the active scene.
  */
 public final class ReplayGltfState {
     public int schemaVersion = GltfJson.CURRENT_SCHEMA_VERSION;
     public String replayUuid;
-    /** Names of reusable scenes ({@code gltf_scenes/<name>.json}) linked into this replay, in priority order. */
+    /**
+     * Names of World Presets ({@code gltf_scenes/<name>.json}) linked into this replay, in priority order.
+     * JSON key and folder name predate the "World Preset" wording and are kept for compatibility.
+     */
     public List<String> linkedScenes = new ArrayList<>();
-    /** Props that belong to this replay only. */
+    /**
+     * Schema 1 flat per-replay props. Read for migration only: {@link SceneBuckets#migrateIfNeeded}
+     * moves them into a {@link SceneBucket} and empties this list (an empty list is not written).
+     */
     public List<PropDefinition> props = new ArrayList<>();
-    /** Ids of shared (scene) props hidden in this replay. */
+    /**
+     * Replay-wide hidden World Preset prop ids (schema 1). Still honoured (union with the active
+     * bucket's {@link SceneBucket#hiddenSharedPropIds}); migration moves them into the initial bucket.
+     */
     public List<String> hiddenSharedPropIds = new ArrayList<>();
+    /** Props of each Flashback scene ("This Scene"), ordered like {@code EditorState.scenes}. */
+    public List<SceneBucket> sceneBuckets = new ArrayList<>();
+    /** Props shown in every Flashback scene of this replay ("All Scenes (This Replay)"). */
+    public List<PropDefinition> replayWideProps = new ArrayList<>();
+    /** Props of deleted Flashback scenes, oldest first (capped at {@link SceneBuckets#MAX_TRASHED}). */
+    public List<TrashedSceneBucket> trashedSceneBuckets = new ArrayList<>();
 
     // ---- per-replay editor UI state (optional; never affects rendering, never written to shared scenes)
 
@@ -36,6 +57,19 @@ public final class ReplayGltfState {
      * {@link PropDefinition#collapsed} flags should be migrated into {@link #expandedPropIds} once.
      */
     public transient boolean legacyUiState;
+
+    /** Read-side marker (not serialized): {@code schemaVersion} found in the file that was read. */
+    public transient int loadedSchemaVersion = GltfJson.CURRENT_SCHEMA_VERSION;
+
+    /**
+     * Not serialized: set by {@link SceneBuckets#migrateIfNeeded} when a schema 1 document was migrated
+     * in memory; {@link SidecarStore#saveReplay} then keeps a {@code <uuid>.json.v1.bak} copy once.
+     */
+    public transient boolean migratedFromV1;
+
+    public boolean wasMigratedFromV1() {
+        return migratedFromV1;
+    }
 
     public ReplayGltfState() {
     }

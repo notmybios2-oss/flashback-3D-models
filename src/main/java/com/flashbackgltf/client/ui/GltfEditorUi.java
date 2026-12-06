@@ -4,12 +4,15 @@ import com.flashbackgltf.client.FlashbackGltfClient;
 import com.flashbackgltf.client.FlashbackGltfRuntime;
 import com.flashbackgltf.client.scene.ClientSceneController;
 import com.flashbackgltf.client.ui.FlashbackUndoTracker.Side;
+import com.flashbackgltf.core.persistence.SceneBucket;
+import com.flashbackgltf.core.persistence.TrashedSceneBucket;
 import com.moulberry.flashback.editor.ui.ReplayUI;
 import com.moulberry.flashback.playback.ReplayServer;
 import imgui.moulberry90.ImGui;
 import imgui.moulberry90.ImGuiIO;
 import imgui.moulberry90.flag.ImGuiKey;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import net.minecraft.client.Minecraft;
@@ -155,6 +158,8 @@ public final class GltfEditorUi {
                     }
                     if (CONTROLLER.scene() != null) {
                         ImGui.separator();
+                        renderSceneMenuItems();
+                        ImGui.separator();
                         String u = CONTROLLER.undoLabel();
                         if (ImGui.menuItem(u == null ? "Undo" : "Undo: " + u, "Ctrl+Z", false, u != null)) {
                             runUndo();
@@ -184,6 +189,39 @@ public final class GltfEditorUi {
             }
         } catch (RuntimeException | LinkageError e) {
             fail("renderMainMenu", e);
+        }
+    }
+
+    /** Active Flashback scene, "Copy 3D Objects from Scene" and "Restore Deleted Scene Props" (M9). */
+    private static void renderSceneMenuItems() {
+        ImGui.textDisabled("Target: This Scene (" + CONTROLLER.activeSceneName() + ")");
+        List<SceneBucket> sources = CONTROLLER.copySources();
+        if (ImGui.beginMenu("Copy 3D Objects from Scene", !sources.isEmpty())) {
+            try {
+                for (SceneBucket b : sources) {
+                    if (ImGui.menuItem(b.nameHint + " (" + b.props.size() + ")##copy" + b.index)) {
+                        List<String> ids = CONTROLLER.copyPropsFromScene(b.index);
+                        ReplayUI.setInfoOverlayShort("Copied " + ids.size() + " 3D object(s) from " + b.nameHint);
+                    }
+                }
+            } finally {
+                ImGui.endMenu();
+            }
+        }
+        List<TrashedSceneBucket> trash = CONTROLLER.trashedScenes();
+        if (!trash.isEmpty() && ImGui.beginMenu("Restore Deleted Scene Props")) {
+            try {
+                for (int i = trash.size() - 1; i >= 0; i--) { // newest first
+                    TrashedSceneBucket t = trash.get(i);
+                    if (ImGui.menuItem(t.nameHint + " (" + t.props.size() + " objects)##trash" + i)) {
+                        List<String> ids = CONTROLLER.restoreDeletedScene(t);
+                        ReplayUI.setInfoOverlayShort("Restored " + ids.size() + " 3D object(s) into "
+                                + CONTROLLER.activeSceneName());
+                    }
+                }
+            } finally {
+                ImGui.endMenu();
+            }
         }
     }
 
@@ -246,6 +284,7 @@ public final class GltfEditorUi {
         try {
             handleHotkeys();
             announceLoadErrors();
+            announceSceneNotices();
             PANELS.render(GIZMO);
             CONTROLLER.endFieldEditIfIdle(ImGui.isAnyItemActive());
             captureFrameSnapshot();
@@ -519,7 +558,7 @@ public final class GltfEditorUi {
         boolean fresh = probeFresh();
         return FlashbackUndoTracker.chooseRedo(CONTROLLER.canRedo(), CONTROLLER.peekRedoSeq(), false,
                 fresh && fbCanRedo, fresh ? fbRedoSeq : EditHistory.NONE,
-                FlashbackUndoTracker.flashbackRedoStale(CONTROLLER.history()));
+                FlashbackUndoTracker.flashbackRedoStale(CONTROLLER.history(), CONTROLLER.historySceneKey()));
     }
 
     static void runUndo() {
@@ -531,6 +570,17 @@ public final class GltfEditorUi {
     static void runRedo() {
         if (CONTROLLER.redo()) {
             ReplayUI.setInfoOverlayShort("Redo: " + CONTROLLER.lastHistoryLabel());
+        }
+    }
+
+    /** Deleted-scene notices of the scene reconciler ("Scene 'X' deleted - N 3D object(s) saved ..."). */
+    private static void announceSceneNotices() {
+        ClientSceneController c = CONTROLLER.scene();
+        if (c == null) {
+            return;
+        }
+        for (String n : c.pollSceneNotices()) {
+            ReplayUI.setInfoOverlay(n);
         }
     }
 

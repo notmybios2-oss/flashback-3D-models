@@ -4,12 +4,18 @@ import com.flashbackgltf.core.asset.GltfAsset;
 import com.flashbackgltf.core.asset.GltfLoadException;
 import com.flashbackgltf.core.asset.GltfLoader;
 import com.flashbackgltf.core.persistence.FileStampTracker;
+import com.flashbackgltf.client.scene.ReplayEnvironment.SceneEntry;
+import com.flashbackgltf.client.scene.ReplayEnvironment.SceneSnapshot;
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.PropScope;
 import com.flashbackgltf.core.persistence.ReplayGltfState;
 import com.flashbackgltf.core.persistence.ResolvedProp;
+import com.flashbackgltf.core.persistence.SceneBucket;
+import com.flashbackgltf.core.persistence.SceneBuckets;
 import com.flashbackgltf.core.persistence.SceneGltfState;
 import com.flashbackgltf.core.persistence.SceneMerger;
 import com.flashbackgltf.core.persistence.SidecarStore;
+import com.flashbackgltf.core.persistence.TrashedSceneBucket;
 import com.flashbackgltf.core.runtime.PoseEvaluator;
 import com.flashbackgltf.core.runtime.PosedInstance;
 import com.flashbackgltf.core.timeline.Keyframe;
@@ -23,6 +29,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -64,6 +71,15 @@ import org.slf4j.LoggerFactory;
  * {@link #moveProp}, {@link #setSharedPropHidden}) writes the dirty sidecars immediately, unless a
  * deferred-save section is open ({@link #beginDeferredSave()} during gizmo / keyframe / field drags):
  * then nothing touches the disk until the outermost {@link #endDeferredSave()} flushes once.
+ *
+ * <p><b>Flashback scenes (M9).</b> Props live in three scopes ({@link PropScope}): the active Flashback
+ * scene's {@link SceneBucket} ("This Scene", the default), {@code replayWideProps} ("All Scenes") and
+ * linked World Presets. {@link #syncScenes()} (every client tick and render frame) reconciles the
+ * buckets with {@link ReplayEnvironment#sceneSnapshot()} by scene object identity: switch, create,
+ * rename and delete ("Delete forever" moves the scene's props into {@code trashedSceneBuckets}). While
+ * exporting nothing is rebound or mutated: Flashback's {@code EditorState.copy()} hands out fresh scene
+ * objects, so the export view is resolved read-only by {@code (index, name)}
+ * ({@link SceneBuckets#resolveBucket}).
  */
 public final class ClientSceneController implements RenderablePropSource {
 
@@ -135,6 +151,34 @@ public final class ClientSceneController implements RenderablePropSource {
     private int deferDepth;
     private int diskWrites;
 
+    // Flashback scenes (M9)
+    /** Live Flashback scene object -&gt; its bucket (empty until the first non-export snapshot). */
+    private final Map<Object, SceneBucket> sceneBindings = new IdentityHashMap<>();
+    /** Bucket of the active live scene ("This Scene" mutations), attached to {@link #replayState}. */
+    private SceneBucket activeBucket;
+    private Object activeSceneToken = ReplayEnvironment.DefaultSceneToken.INSTANCE;
+    private int activeSceneIndex;
+    private String activeSceneName = SceneBuckets.DEFAULT_SCENE_NAME;
+    /** Scene view used by the last {@link #rebuild()} (live active scene, or the export job's scene). */
+    private int viewIndex;
+    private String viewName = SceneBuckets.DEFAULT_SCENE_NAME;
+    private boolean viewExporting;
+    private final List<SceneListener> sceneListeners = new ArrayList<>();
+    private final List<String> sceneNotices = new ArrayList<>();
+    private String lastSceneNotice;
+    private java.util.function.LongSupplier clock = System::currentTimeMillis;
+
+    /** Observer of Flashback scene changes (UI: per-scene undo history, selection). */
+    public interface SceneListener {
+        /** Before the active scene changes (old scene still active: pending edits can be committed). */
+        default void beforeActiveSceneChange(Object oldToken, Object newToken) {
+        }
+
+        /** After the active scene changed or scenes were created / renamed / deleted. */
+        default void afterScenesChanged() {
+        }
+    }
+
     public ClientSceneController(ReplayEnvironment env, AssetLifecycleListener assetListener) {
         this.env = Objects.requireNonNull(env, "env");
         this.assetListener = assetListener == null ? AssetLifecycleListener.NONE : assetListener;
@@ -150,6 +194,7 @@ public final class ClientSceneController implements RenderablePropSource {
         if (activeUuid == null) {
             return;
         }
+        syncScenes();
         if (++ticksSincePoll >= HOT_RELOAD_INTERVAL_TICKS) {
             ticksSincePoll = 0;
             if (!env.exporting()) {
@@ -222,6 +267,15 @@ public final class ClientSceneController implements RenderablePropSource {
         dirtyScenes.clear();
         deferDepth = 0;
         lastSaveError = null;
+        sceneBindings.clear();
+        activeBucket = null;
+        activeSceneToken = ReplayEnvironment.DefaultSceneToken.INSTANCE;
+        activeSceneIndex = 0;
+        activeSceneName = SceneBuckets.DEFAULT_SCENE_NAME;
+        viewIndex = 0;
+        viewName = SceneBuckets.DEFAULT_SCENE_NAME;
+        viewExporting = false;
+        sceneNotices.clear();
         for (Path p : tracker.trackedPaths()) {
             tracker.untrack(p);
         }
@@ -255,6 +309,17 @@ public final class ClientSceneController implements RenderablePropSource {
         for (String name : state.linkedScenes) {
             loadSceneIntoCache(name);
         }
+        sceneBindings.clear();
+        activeBucket = null;
+        SceneSnapshot snap = snapshot();
+        if (snap.exporting()) {
+            // export copy: read-only view; buckets are bound once the live editor state is back
+            viewIndex = snap.activeIndex();
+            viewName = snap.active().name();
+            viewExporting = true;
+        } else {
+            initialBind(snap);
+        }
         if (state.legacyUiState) {
             migrateLegacyUiState();
         }
@@ -287,7 +352,7 @@ public final class ClientSceneController implements RenderablePropSource {
     /** Re-merges scenes + replay props and re-binds slots (keeping posed instances of unchanged props). */
     private void rebuild() {
         List<String> warnings = new ArrayList<>();
-        resolved = SceneMerger.resolve(replayState, name -> scenes.get(name), warnings);
+        resolved = SceneMerger.resolve(replayState, viewIndex, viewName, name -> scenes.get(name), warnings);
         for (String w : warnings) {
             LOGGER.warn("glTF scene merge: {}", w);
         }
@@ -427,6 +492,7 @@ public final class ClientSceneController implements RenderablePropSource {
         if (activeUuid == null) {
             return List.of();
         }
+        syncScenes();
         double tick;
         try {
             tick = env.currentTick();
@@ -460,6 +526,387 @@ public final class ClientSceneController implements RenderablePropSource {
         } catch (RuntimeException e) {
             return false;
         }
+    }
+
+
+    // ------------------------------------------------------------------ Flashback scenes (M9)
+
+    private SceneSnapshot snapshot() {
+        try {
+            SceneSnapshot snap = env.sceneSnapshot();
+            return snap != null ? snap : SceneSnapshot.single(isExporting());
+        } catch (RuntimeException e) {
+            return SceneSnapshot.single(isExporting());
+        }
+    }
+
+    /**
+     * Reconciles the scene buckets with Flashback's scenes (called every client tick and render frame;
+     * cheap when nothing changed). While exporting only the read-only render view follows the export
+     * job's scene; nothing is rebound, trashed or written. Returns true when the visible props changed.
+     */
+    public boolean syncScenes() {
+        if (activeUuid == null || replayState == null) {
+            return false;
+        }
+        SceneSnapshot snap = snapshot();
+        if (snap.exporting()) {
+            return setExportView(snap.activeIndex(), snap.active().name());
+        }
+        if (sceneBindings.isEmpty() || noneBound(snap)) {
+            // first live snapshot (or Flashback replaced every scene object, e.g. editor state reloaded)
+            Object old = activeSceneToken;
+            boolean switching = old != snap.active().identityToken();
+            if (switching) {
+                fireBefore(old, snap.active().identityToken());
+            }
+            initialBind(snap);
+            rebuild();
+            fireAfter();
+            return true;
+        }
+        return reconcile(snap);
+    }
+
+    private boolean noneBound(SceneSnapshot snap) {
+        for (SceneEntry e : snap.scenes()) {
+            if (sceneBindings.containsKey(e.identityToken())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean setExportView(int index, String name) {
+        if (viewExporting && viewIndex == index && viewName.equals(name)) {
+            return false;
+        }
+        viewIndex = index;
+        viewName = name;
+        viewExporting = true;
+        rebuild();
+        return true;
+    }
+
+    /**
+     * Binds every live scene to a bucket: exact {@code (index, nameHint)}, then the only bucket with that
+     * name, then the bucket at that index, else a new empty bucket. Unmatched buckets are kept (after the
+     * live ones) so nothing is lost. Migrates schema 1 props into the active scene first. Never writes.
+     */
+    private void initialBind(SceneSnapshot snap) {
+        SceneEntry active = snap.active();
+        SceneBuckets.migrateIfNeeded(replayState, active.index(), active.name());
+        sceneBindings.clear();
+        List<SceneBucket> pool = new ArrayList<>(replayState.sceneBuckets);
+        List<SceneEntry> entries = snap.scenes();
+        SceneBucket[] bound = new SceneBucket[entries.size()];
+        for (int i = 0; i < bound.length; i++) {
+            SceneEntry e = entries.get(i);
+            for (SceneBucket b : pool) {
+                if (b.index == e.index() && b.nameHint.equals(e.name())) {
+                    bound[i] = b;
+                    break;
+                }
+            }
+            if (bound[i] != null) {
+                removeIdentity(pool, bound[i]);
+            }
+        }
+        for (int i = 0; i < bound.length; i++) {
+            if (bound[i] != null) {
+                continue;
+            }
+            SceneBucket unique = null;
+            int matches = 0;
+            for (SceneBucket b : pool) {
+                if (!entries.get(i).name().isEmpty() && b.nameHint.equals(entries.get(i).name())) {
+                    unique = b;
+                    matches++;
+                }
+            }
+            if (matches == 1) {
+                bound[i] = unique;
+                removeIdentity(pool, unique);
+            }
+        }
+        for (int i = 0; i < bound.length; i++) {
+            if (bound[i] != null) {
+                continue;
+            }
+            for (SceneBucket b : pool) {
+                if (b.index == entries.get(i).index()) {
+                    bound[i] = b;
+                    break;
+                }
+            }
+            if (bound[i] != null) {
+                removeIdentity(pool, bound[i]);
+            }
+        }
+        List<SceneBucket> ordered = new ArrayList<>(bound.length + pool.size());
+        for (int i = 0; i < bound.length; i++) {
+            SceneEntry e = entries.get(i);
+            SceneBucket b = bound[i] != null ? bound[i] : new SceneBucket(i, e.name());
+            b.index = i;
+            b.nameHint = e.name();
+            sceneBindings.put(e.identityToken(), b);
+            ordered.add(b);
+        }
+        for (SceneBucket orphan : pool) {
+            LOGGER.warn("glTF scene bucket '{}' (index {}) matches no Flashback scene; kept", orphan.nameHint, orphan.index);
+            ordered.add(orphan);
+        }
+        SceneBuckets.reindex(ordered);
+        replayState.sceneBuckets = ordered;
+        setActive(snap);
+    }
+
+    private static void removeIdentity(List<SceneBucket> list, SceneBucket b) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) == b) {
+                list.remove(i);
+                return;
+            }
+        }
+    }
+
+    private boolean reconcile(SceneSnapshot snap) {
+        Set<Object> live = Collections.newSetFromMap(new IdentityHashMap<>());
+        boolean created = false;
+        boolean renamed = false;
+        boolean moved = false;
+        for (SceneEntry e : snap.scenes()) {
+            live.add(e.identityToken());
+            SceneBucket b = sceneBindings.get(e.identityToken());
+            if (b == null) {
+                created = true;
+            } else {
+                renamed |= !b.nameHint.equals(e.name());
+                moved |= b.index != e.index();
+            }
+        }
+        List<Object> gone = new ArrayList<>();
+        for (Object token : sceneBindings.keySet()) {
+            if (!live.contains(token)) {
+                gone.add(token);
+            }
+        }
+        Object newActive = snap.active().identityToken();
+        boolean switching = newActive != activeSceneToken;
+        if (!created && !renamed && !moved && gone.isEmpty() && !switching) {
+            if (viewExporting || viewIndex != activeSceneIndex || !viewName.equals(activeSceneName)) {
+                setActive(snap); // export finished: back to the live scene
+                rebuild();
+                return true;
+            }
+            return false;
+        }
+        if (switching) {
+            fireBefore(activeSceneToken, newActive);
+        }
+        boolean save = false;
+        for (Object token : gone) {
+            SceneBucket b = sceneBindings.remove(token);
+            removeIdentity(replayState.sceneBuckets, b);
+            int n = b.props.size();
+            TrashedSceneBucket t = SceneBuckets.trash(replayState, b, clock.getAsLong());
+            if (t != null) {
+                notice("Scene '" + b.nameHint + "' deleted - " + n + " 3D object(s) saved in glTF -> Restore Deleted Scene Props");
+            }
+            save = true;
+        }
+        List<SceneBucket> ordered = new ArrayList<>();
+        for (SceneEntry e : snap.scenes()) {
+            SceneBucket b = sceneBindings.get(e.identityToken());
+            if (b == null) {
+                b = new SceneBucket(e.index(), e.name());
+                sceneBindings.put(e.identityToken(), b);
+            } else if (!b.nameHint.equals(e.name())) {
+                LOGGER.info("Flashback scene '{}' renamed to '{}'", b.nameHint, e.name());
+                b.nameHint = e.name();
+                save = true;
+            }
+            b.index = e.index();
+            ordered.add(b);
+        }
+        for (SceneBucket b : replayState.sceneBuckets) {
+            boolean isLive = false;
+            for (SceneBucket o : ordered) {
+                isLive |= o == b;
+            }
+            if (!isLive) {
+                ordered.add(b); // unmatched bucket from disk: keep it after the live scenes
+            }
+        }
+        SceneBuckets.reindex(ordered);
+        replayState.sceneBuckets = ordered;
+        setActive(snap);
+        if (created || moved || save) {
+            replayDirty = true;
+        }
+        rebuild();
+        if (save) {
+            afterMutation();
+        }
+        fireAfter();
+        return true;
+    }
+
+    private void setActive(SceneSnapshot snap) {
+        SceneEntry a = snap.active();
+        activeSceneToken = a.identityToken();
+        activeSceneIndex = a.index();
+        activeSceneName = a.name();
+        activeBucket = sceneBindings.get(activeSceneToken);
+        viewIndex = activeSceneIndex;
+        viewName = activeSceneName;
+        viewExporting = false;
+    }
+
+    /** The active scene's bucket, created (attached) when the replay was opened during an export. */
+    private SceneBucket editableBucket() {
+        if (activeBucket == null || !SceneBuckets.isAttached(replayState, activeBucket)) {
+            activeBucket = SceneBuckets.ensureBucket(replayState, activeSceneIndex, activeSceneName);
+        }
+        return activeBucket;
+    }
+
+    private void fireBefore(Object oldToken, Object newToken) {
+        for (SceneListener l : List.copyOf(sceneListeners)) {
+            try {
+                l.beforeActiveSceneChange(oldToken, newToken);
+            } catch (RuntimeException e) {
+                LOGGER.error("glTF scene listener failed", e);
+            }
+        }
+    }
+
+    private void fireAfter() {
+        for (SceneListener l : List.copyOf(sceneListeners)) {
+            try {
+                l.afterScenesChanged();
+            } catch (RuntimeException e) {
+                LOGGER.error("glTF scene listener failed", e);
+            }
+        }
+    }
+
+    private void notice(String text) {
+        LOGGER.info("{}", text);
+        sceneNotices.add(text);
+        lastSceneNotice = text;
+    }
+
+    public void addSceneListener(SceneListener listener) {
+        if (listener != null && !sceneListeners.contains(listener)) {
+            sceneListeners.add(listener);
+        }
+    }
+
+    public void removeSceneListener(SceneListener listener) {
+        sceneListeners.remove(listener);
+    }
+
+    /** Test seam for the deleted-scene timestamp. */
+    public void setClock(java.util.function.LongSupplier clock) {
+        this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    /** Identity of the active Flashback scene (per-scene undo history key); a constant without scenes. */
+    public Object activeSceneKey() {
+        return activeSceneToken;
+    }
+
+    /** Index of the active Flashback scene (0 without scenes). */
+    public int activeSceneIndex() {
+        return activeSceneIndex;
+    }
+
+    /** Name of the active Flashback scene ("Scene 1" without scenes). */
+    public String activeSceneName() {
+        return activeSceneName;
+    }
+
+    /** True while the render view follows an export job's scene (read-only). */
+    public boolean isExportView() {
+        return viewExporting;
+    }
+
+    /** Identity set of the bound live Flashback scene objects. */
+    public Set<Object> liveSceneTokens() {
+        Set<Object> out = Collections.newSetFromMap(new IdentityHashMap<>());
+        out.addAll(sceneBindings.keySet());
+        return out;
+    }
+
+    /** Scene buckets of the open replay, ordered like Flashback's scenes (live objects, read-only use). */
+    public List<SceneBucket> getSceneBuckets() {
+        return replayState == null ? List.of() : List.copyOf(replayState.sceneBuckets);
+    }
+
+    /** Deleted-scene entries, oldest first (live objects, read-only use). */
+    public List<TrashedSceneBucket> getTrashedSceneBuckets() {
+        return replayState == null ? List.of() : List.copyOf(replayState.trashedSceneBuckets);
+    }
+
+    /** Removes a trash entry (identity); returns its former position or -1. Saved like any mutation. */
+    public int removeTrashedSceneBucket(TrashedSceneBucket t) {
+        requireOpen();
+        List<TrashedSceneBucket> list = replayState.trashedSceneBuckets;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) == t) {
+                list.remove(i);
+                replayDirty = true;
+                afterMutation();
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** Re-inserts a trash entry (undo of a restore) at {@code index} (clamped). */
+    public void insertTrashedSceneBucket(int index, TrashedSceneBucket t) {
+        requireOpen();
+        List<TrashedSceneBucket> list = replayState.trashedSceneBuckets;
+        if (t == null || list.stream().anyMatch(x -> x == t)) {
+            return;
+        }
+        list.add(Math.max(0, Math.min(list.size(), index)), t);
+        while (list.size() > SceneBuckets.MAX_TRASHED) {
+            list.remove(0);
+        }
+        replayDirty = true;
+        afterMutation();
+    }
+
+    /** Status texts produced since the last call ("Scene 'X' deleted - ..."), oldest first. */
+    public List<String> pollSceneNotices() {
+        List<String> out = List.copyOf(sceneNotices);
+        sceneNotices.clear();
+        return out;
+    }
+
+    /** Most recent scene status text (kept after polling), or null. */
+    public String lastSceneNotice() {
+        return lastSceneNotice;
+    }
+
+    /** True when {@code id} is used by any prop of the replay sidecar (every scene, trash) or a cached preset. */
+    public boolean isPropIdTaken(String id) {
+        if (id == null || replayState == null) {
+            return false;
+        }
+        if (findOwner(id) != null || SceneBuckets.allPropIds(replayState).contains(id)) {
+            return true;
+        }
+        for (SceneGltfState sc : scenes.values()) {
+            for (PropDefinition p : sc.props) {
+                if (p != null && id.equals(p.id)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------ hot reload
@@ -634,8 +1081,23 @@ public final class ClientSceneController implements RenderablePropSource {
         return replayDirty || !dirtyScenes.isEmpty();
     }
 
-    /** Where an editable prop lives: {@code sceneName == null} means the replay sidecar. */
-    public record PropLocation(PropDefinition prop, String sceneName) {
+    /**
+     * Where an editable prop lives: {@code scope} routes mutations to the backing list;
+     * {@code sceneName} is the World Preset name for {@link PropScope#WORLD_PRESET}, null otherwise.
+     */
+    public record PropLocation(PropDefinition prop, PropScope scope, String sceneName) {
+        public PropLocation {
+            Objects.requireNonNull(scope, "scope");
+        }
+
+        /** Legacy shape: {@code sceneName == null} = This Scene, otherwise a World Preset. */
+        public PropLocation(PropDefinition prop, String sceneName) {
+            this(prop, sceneName == null ? PropScope.THIS_SCENE : PropScope.WORLD_PRESET, sceneName);
+        }
+
+        public boolean isWorldPreset() {
+            return scope == PropScope.WORLD_PRESET;
+        }
     }
 
     /** Finds a prop by id in the replay sidecar or any cached scene (hidden / invisible props included). */
@@ -644,12 +1106,12 @@ public final class ClientSceneController implements RenderablePropSource {
             return null;
         }
         Owner o = findOwner(id);
-        return o == null ? null : new PropLocation(o.list.get(o.index), o.sceneName);
+        return o == null ? null : new PropLocation(o.list.get(o.index), o.scope, o.sceneName);
     }
 
     /**
-     * Every editable prop in display order: linked scenes (in link order) then replay props,
-     * including shared props hidden in this replay and props with {@code visible == false}.
+     * Every editable prop of the active Flashback scene in display order: World Presets (in link order),
+     * All Scenes, then This Scene, including preset props hidden here and props with {@code visible == false}.
      */
     public List<PropLocation> listEditableProps() {
         if (replayState == null) {
@@ -664,31 +1126,67 @@ public final class ClientSceneController implements RenderablePropSource {
             }
             for (PropDefinition p : scene.props) {
                 if (p != null && p.id != null && seen.add(p.id)) {
-                    out.add(new PropLocation(p, name));
+                    out.add(new PropLocation(p, PropScope.WORLD_PRESET, name));
+                }
+            }
+        }
+        for (PropDefinition p : replayState.replayWideProps) {
+            if (p != null && p.id != null && seen.add(p.id)) {
+                out.add(new PropLocation(p, PropScope.ALL_SCENES, null));
+            }
+        }
+        SceneBucket bucket = viewBucket();
+        if (bucket != null) {
+            for (PropDefinition p : bucket.props) {
+                if (p != null && p.id != null && seen.add(p.id)) {
+                    out.add(new PropLocation(p, PropScope.THIS_SCENE, null));
                 }
             }
         }
         for (PropDefinition p : replayState.props) {
             if (p != null && p.id != null && seen.add(p.id)) {
-                out.add(new PropLocation(p, null));
+                out.add(new PropLocation(p, PropScope.THIS_SCENE, null));
             }
         }
         return out;
     }
 
-    /** True if the shared prop is listed in {@code hiddenSharedPropIds} of the open replay. */
-    public boolean isSharedPropHidden(String id) {
-        return replayState != null && id != null && replayState.hiddenSharedPropIds.contains(id);
+    /** The bucket of the current view (live active scene; export: read-only resolution), or null. */
+    private SceneBucket viewBucket() {
+        if (!viewExporting && activeBucket != null) {
+            return activeBucket;
+        }
+        SceneBucket b = SceneBuckets.resolveBucket(replayState, viewIndex, viewName, null);
+        return SceneBuckets.isAttached(replayState, b) ? b : null;
     }
 
-    /** Hides / un-hides a shared (scene) prop in this replay only. Returns false when nothing changed. */
+    /**
+     * True if the World Preset prop is hidden in the active Flashback scene (its bucket's
+     * {@code hiddenSharedPropIds}, or the legacy replay-wide list).
+     */
+    public boolean isSharedPropHidden(String id) {
+        if (replayState == null || id == null) {
+            return false;
+        }
+        if (replayState.hiddenSharedPropIds.contains(id)) {
+            return true;
+        }
+        SceneBucket b = viewBucket();
+        return b != null && b.hiddenSharedPropIds.contains(id);
+    }
+
+    /** Hides / un-hides a World Preset prop in the active scene only. Returns false when nothing changed. */
     public boolean setSharedPropHidden(String id, boolean hidden) {
         requireOpen();
         if (id == null) {
             return false;
         }
-        boolean changed = hidden ? !replayState.hiddenSharedPropIds.contains(id) && replayState.hiddenSharedPropIds.add(id)
-                : replayState.hiddenSharedPropIds.remove(id);
+        boolean changed;
+        if (hidden) {
+            changed = !isSharedPropHidden(id) && editableBucket().hiddenSharedPropIds.add(id);
+        } else {
+            changed = replayState.hiddenSharedPropIds.remove(id) | editableBucket().hiddenSharedPropIds.remove(id);
+        }
         if (changed) {
             replayDirty = true;
             rebuild();
@@ -697,41 +1195,67 @@ public final class ClientSceneController implements RenderablePropSource {
         return changed;
     }
 
-    /**
-     * Moves a prop between the replay ({@code targetScene == null}) and a scene (created and linked
-     * when needed). The prop keeps its id; moving to the replay also drops it from
-     * {@code hiddenSharedPropIds}. Returns false when the id is unknown or already there.
-     */
+    /** Legacy form: {@code targetScene == null} = This Scene, otherwise the World Preset of that name. */
     public boolean moveProp(String id, String targetScene) {
+        return moveProp(id, targetScene == null ? PropScope.THIS_SCENE : PropScope.WORLD_PRESET, targetScene);
+    }
+
+    /**
+     * Moves a prop to another scope (a World Preset is created and linked when needed). The prop keeps
+     * its id; moving out of a preset drops the id from every hidden list. Returns false when the id is
+     * unknown or already there.
+     */
+    public boolean moveProp(String id, PropScope scope, String presetName) {
         requireOpen();
+        Objects.requireNonNull(scope, "scope");
         Owner owner = id == null ? null : findOwner(id);
-        if (owner == null || Objects.equals(owner.sceneName, targetScene)) {
+        String preset = scope == PropScope.WORLD_PRESET ? SidecarStore.validateSceneName(presetName) : null;
+        if (owner == null || (owner.scope == scope && Objects.equals(owner.sceneName, preset))) {
             return false;
         }
         SceneGltfState target = null;
-        if (targetScene != null) {
-            target = getSceneState(SidecarStore.validateSceneName(targetScene));
+        if (preset != null) {
+            target = getSceneState(preset);
             if (target == null) {
                 return false;
             }
         }
         PropDefinition p = owner.list.remove(owner.index);
         markDirty(owner);
-        if (target == null) {
-            replayState.props.add(p);
-            replayState.hiddenSharedPropIds.remove(p.id);
-            replayDirty = true;
-        } else {
-            target.props.add(p);
-            dirtyScenes.add(targetScene);
-            if (!replayState.linkedScenes.contains(targetScene)) {
-                replayState.linkedScenes.add(targetScene);
-                replayDirty = true;
-            }
-        }
+        insert(scope, preset, target, p);
         rebuild();
         afterMutation();
         return true;
+    }
+
+    private void insert(PropScope scope, String preset, SceneGltfState target, PropDefinition p) {
+        switch (scope) {
+            case WORLD_PRESET -> {
+                target.props.add(p);
+                dirtyScenes.add(preset);
+                if (!replayState.linkedScenes.contains(preset)) {
+                    replayState.linkedScenes.add(preset);
+                    replayDirty = true;
+                }
+            }
+            case ALL_SCENES -> {
+                replayState.replayWideProps.add(p);
+                clearHidden(p.id);
+                replayDirty = true;
+            }
+            case THIS_SCENE -> {
+                editableBucket().props.add(p);
+                clearHidden(p.id);
+                replayDirty = true;
+            }
+        }
+    }
+
+    private void clearHidden(String id) {
+        replayState.hiddenSharedPropIds.remove(id);
+        for (SceneBucket b : replayState.sceneBuckets) {
+            b.hiddenSharedPropIds.remove(id);
+        }
     }
 
     /** The loaded model referenced by {@code assetPath} (null when not loaded / failed / unused). */
@@ -776,35 +1300,32 @@ public final class ClientSceneController implements RenderablePropSource {
 
     // ------------------------------------------------------------------ M4 API (write)
 
-    /** Adds a per-replay prop. Assigns a UUID id when missing, sorts its keyframes. Returns the id. */
+    /** Adds a prop to the active Flashback scene. Assigns a UUID id when missing, sorts keyframes. Returns the id. */
     public String addProp(PropDefinition prop) {
-        return addProp(null, prop);
+        return addProp(PropScope.THIS_SCENE, null, prop);
+    }
+
+    /** Legacy form: {@code sceneName == null} = This Scene, otherwise that World Preset. */
+    public String addProp(String sceneName, PropDefinition prop) {
+        return addProp(sceneName == null ? PropScope.THIS_SCENE : PropScope.WORLD_PRESET, sceneName, prop);
     }
 
     /**
-     * Adds a prop to the replay ({@code sceneName == null}) or to a scene (created if absent; it is
-     * linked into the replay when not linked yet). Returns the prop id.
+     * Adds a prop to a scope: the active Flashback scene, every scene of the replay, or a World Preset
+     * (created if absent and linked into the replay). Returns the prop id.
      */
-    public String addProp(String sceneName, PropDefinition prop) {
+    public String addProp(PropScope scope, String presetName, PropDefinition prop) {
+        Objects.requireNonNull(scope, "scope");
         Objects.requireNonNull(prop, "prop");
         requireOpen();
         ensureId(prop);
-        if (findOwner(prop.id) != null) {
+        if (isPropIdTaken(prop.id)) {
             throw new IllegalArgumentException("prop id already exists: " + prop.id);
         }
         normalizeProp(prop);
-        if (sceneName == null) {
-            replayState.props.add(prop);
-            replayDirty = true;
-        } else {
-            SceneGltfState scene = getSceneState(SidecarStore.validateSceneName(sceneName));
-            scene.props.add(prop);
-            dirtyScenes.add(sceneName);
-            if (!replayState.linkedScenes.contains(sceneName)) {
-                replayState.linkedScenes.add(sceneName);
-                replayDirty = true;
-            }
-        }
+        String preset = scope == PropScope.WORLD_PRESET ? SidecarStore.validateSceneName(presetName) : null;
+        SceneGltfState target = preset == null ? null : getSceneState(preset);
+        insert(scope, preset, target, prop);
         rebuild();
         afterMutation();
         return prop.id;
@@ -1056,29 +1577,41 @@ public final class ClientSceneController implements RenderablePropSource {
 
     // ------------------------------------------------------------------ helpers
 
-    private record Owner(List<PropDefinition> list, int index, String sceneName) {
+    private record Owner(List<PropDefinition> list, int index, PropScope scope, String sceneName) {
     }
 
+    /** Owner among the editable lists of the active scene: All Scenes, This Scene, legacy, cached presets. */
     private Owner findOwner(String id) {
-        List<PropDefinition> rp = replayState.props;
-        for (int i = 0; i < rp.size(); i++) {
-            if (rp.get(i) != null && id.equals(rp.get(i).id)) {
-                return new Owner(rp, i, null);
-            }
+        Owner o = indexIn(replayState.replayWideProps, id, PropScope.ALL_SCENES, null);
+        if (o != null) {
+            return o;
+        }
+        SceneBucket bucket = viewBucket();
+        if (bucket != null && (o = indexIn(bucket.props, id, PropScope.THIS_SCENE, null)) != null) {
+            return o;
+        }
+        if ((o = indexIn(replayState.props, id, PropScope.THIS_SCENE, null)) != null) {
+            return o;
         }
         for (Map.Entry<String, SceneGltfState> e : scenes.entrySet()) {
-            List<PropDefinition> sp = e.getValue().props;
-            for (int i = 0; i < sp.size(); i++) {
-                if (sp.get(i) != null && id.equals(sp.get(i).id)) {
-                    return new Owner(sp, i, e.getKey());
-                }
+            if ((o = indexIn(e.getValue().props, id, PropScope.WORLD_PRESET, e.getKey())) != null) {
+                return o;
+            }
+        }
+        return null;
+    }
+
+    private static Owner indexIn(List<PropDefinition> list, String id, PropScope scope, String sceneName) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) != null && id.equals(list.get(i).id)) {
+                return new Owner(list, i, scope, sceneName);
             }
         }
         return null;
     }
 
     private void markDirty(Owner owner) {
-        if (owner.sceneName == null) {
+        if (owner.scope != PropScope.WORLD_PRESET) {
             replayDirty = true;
         } else {
             dirtyScenes.add(owner.sceneName);
@@ -1113,10 +1646,22 @@ public final class ClientSceneController implements RenderablePropSource {
         if (s.trackColourOverrides == null) {
             s.trackColourOverrides = new LinkedHashMap<>();
         }
-        s.props.removeIf(Objects::isNull);
-        for (PropDefinition p : s.props) {
-            ensureId(p);
-            normalizeProp(p);
+        SceneBuckets.normalizeLists(s);
+        List<List<PropDefinition>> lists = new ArrayList<>();
+        lists.add(s.props);
+        lists.add(s.replayWideProps);
+        for (SceneBucket b : s.sceneBuckets) {
+            lists.add(b.props);
+        }
+        for (TrashedSceneBucket t : s.trashedSceneBuckets) {
+            lists.add(t.props);
+        }
+        for (List<PropDefinition> list : lists) {
+            list.removeIf(Objects::isNull);
+            for (PropDefinition p : list) {
+                ensureId(p);
+                normalizeProp(p);
+            }
         }
     }
 

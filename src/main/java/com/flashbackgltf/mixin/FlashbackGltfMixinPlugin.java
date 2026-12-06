@@ -21,7 +21,8 @@ public final class FlashbackGltfMixinPlugin implements IMixinConfigPlugin {
     public static final Set<String> EDITOR_SCENE_MIXINS = Set.of(
             "com.flashbackgltf.mixin.MixinEditorScene",
             "com.flashbackgltf.mixin.EditorSceneAccessor",
-            "com.flashbackgltf.mixin.EditorSceneHistoryAccessor");
+            "com.flashbackgltf.mixin.EditorSceneHistoryAccessor",
+            "com.flashbackgltf.mixin.EditorStateAccessor");
     /** Flashback GLFW key routing hook (M7, always applied: editor shortcuts on every keyboard layout). */
     public static final String CUSTOM_IMGUI_GLFW_MIXIN = "com.flashbackgltf.mixin.MixinCustomImGuiImplGlfw";
 

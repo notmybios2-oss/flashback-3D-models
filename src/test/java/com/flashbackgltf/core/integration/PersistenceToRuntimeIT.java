@@ -115,7 +115,7 @@ class PersistenceToRuntimeIT {
             PropDefinition original = originals.get(reloaded.id);
             assertNotNull(original, "unexpected prop " + reloaded.id);
             assertNotSame(original, reloaded);
-            assertEquals(original.id.equals("scene-prop") ? ResolvedProp.Scope.SHARED : ResolvedProp.Scope.REPLAY,
+            assertEquals(original.id.equals("scene-prop") ? com.flashbackgltf.core.persistence.PropScope.WORLD_PRESET : com.flashbackgltf.core.persistence.PropScope.THIS_SCENE,
                     rp.scope());
 
             GltfAsset diskAsset = GltfLoader.load(Path.of(reloaded.assetPath));

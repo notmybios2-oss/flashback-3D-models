@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.flashbackgltf.core.asset.AssetTestSupport;
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.SceneTestSupport;
 import com.flashbackgltf.core.persistence.ReplayGltfState;
 import com.flashbackgltf.core.persistence.ResolvedProp;
 import com.flashbackgltf.core.persistence.SceneGltfState;
@@ -158,7 +159,7 @@ class ClientSceneControllerTest {
         ctl.clientTick();
         assertEquals(UUID_A, ctl.getActiveReplayUuid());
         assertEquals(3, ctl.getResolvedProps().size());
-        assertEquals(ResolvedProp.Scope.SHARED, ctl.getResolvedProps().get(0).scope());
+        assertEquals(com.flashbackgltf.core.persistence.PropScope.WORLD_PRESET, ctl.getResolvedProps().get(0).scope());
         List<RenderableProp> vis = ctl.evaluateVisibleProps();
         assertEquals(3, vis.size());
         RenderableProp cam = vis.stream().filter(r -> r.id().equals("cam-1")).findFirst().orElseThrow();
@@ -290,7 +291,7 @@ class ClientSceneControllerTest {
         assertFalse(ctl.isDirty());
         assertEquals(0, ctl.saveAllDirty());
         ReplayGltfState onDisk = store.loadReplay(UUID_A);
-        assertEquals(List.of(id), onDisk.props.stream().map(d -> d.id).toList());
+        assertEquals(List.of(id), SceneTestSupport.thisScene(onDisk).stream().map(d -> d.id).toList());
         assertEquals(List.of("props_lib"), onDisk.linkedScenes);
         assertEquals("lamp", store.loadScene("props_lib").props.get(0).id);
 
@@ -307,7 +308,7 @@ class ClientSceneControllerTest {
 
         env.uuid = null;
         ctl.clientTick(); // close saves dirty state
-        assertTrue(store.loadReplay(UUID_A).props.isEmpty());
+        assertTrue(SceneTestSupport.thisScene(store.loadReplay(UUID_A)).isEmpty());
         assertTrue(store.loadScene("props_lib").props.isEmpty());
     }
 
@@ -400,22 +401,22 @@ class ClientSceneControllerTest {
 
         String id = ctl.addProp(prop("a", CAM, 0));
         assertFalse(ctl.isDirty());
-        assertEquals(1, store.loadReplay(UUID_A).props.size(), "addProp saved");
+        assertEquals(1, SceneTestSupport.thisScene(store.loadReplay(UUID_A)).size(), "addProp saved");
 
         PropDefinition p = ctl.findProp(id).prop();
         p.name = "renamed";
         assertTrue(ctl.updateProp(p));
-        assertEquals("renamed", store.loadReplay(UUID_A).props.get(0).name, "updateProp saved");
+        assertEquals("renamed", SceneTestSupport.thisScene(store.loadReplay(UUID_A)).get(0).name, "updateProp saved");
 
         ctl.addProp("street", prop("s", CAM, 3));
         assertEquals(1, store.loadScene("street").props.size(), "scene prop saved");
         assertEquals(List.of("street"), store.loadReplay(UUID_A).linkedScenes, "link saved");
 
         assertTrue(ctl.setSharedPropHidden("s", true));
-        assertEquals(List.of("s"), store.loadReplay(UUID_A).hiddenSharedPropIds, "hide saved");
+        assertEquals(List.of("s"), store.loadReplay(UUID_A).sceneBuckets.get(0).hiddenSharedPropIds, "hide saved (per scene)");
 
         assertTrue(ctl.moveProp(id, "street"));
-        assertTrue(store.loadReplay(UUID_A).props.isEmpty(), "move saved (replay side)");
+        assertTrue(SceneTestSupport.thisScene(store.loadReplay(UUID_A)).isEmpty(), "move saved (replay side)");
         assertEquals(2, store.loadScene("street").props.size(), "move saved (scene side)");
 
         assertTrue(ctl.deleteProp(id));
@@ -445,13 +446,13 @@ class ClientSceneControllerTest {
         }
         assertTrue(ctl.isSaveDeferred());
         assertEquals(w0, ctl.diskWrites(), "zero disk writes mid-drag");
-        assertEquals(0.0, store.loadReplay(UUID_A).props.get(0).position.x, 0.0, "disk still has the pre-drag state");
+        assertEquals(0.0, SceneTestSupport.thisScene(store.loadReplay(UUID_A)).get(0).position.x, 0.0, "disk still has the pre-drag state");
         assertTrue(ctl.isDirty());
         assertEquals(0, ctl.endDeferredSave(), "inner end does not flush");
         assertEquals(w0, ctl.diskWrites());
         assertEquals(1, ctl.endDeferredSave(), "outermost end flushes once");
         assertEquals(w0 + 1, ctl.diskWrites());
-        assertEquals(30.0, store.loadReplay(UUID_A).props.get(0).position.x, 0.0);
+        assertEquals(30.0, SceneTestSupport.thisScene(store.loadReplay(UUID_A)).get(0).position.x, 0.0);
         assertFalse(ctl.isDirty());
         assertEquals(0, ctl.endDeferredSave(), "unbalanced end is harmless");
 
@@ -462,7 +463,7 @@ class ClientSceneControllerTest {
         ctl.updateProp(p);
         env.uuid = UUID_B;
         ctl.clientTick();
-        assertEquals(99.0, store.loadReplay(UUID_A).props.get(0).position.x, 0.0);
+        assertEquals(99.0, SceneTestSupport.thisScene(store.loadReplay(UUID_A)).get(0).position.x, 0.0);
         assertFalse(ctl.isSaveDeferred());
     }
 
@@ -510,7 +511,7 @@ class ClientSceneControllerTest {
         assertNotNull(ctl.getPosedProp(created));
 
         // the flushed state is what is on disk, including the optional UI metadata
-        PropDefinition saved = store.loadReplay(UUID_A).props.stream().filter(d -> d.id.equals("a")).findFirst().orElseThrow();
+        PropDefinition saved = SceneTestSupport.thisScene(store.loadReplay(UUID_A)).stream().filter(d -> d.id.equals("a")).findFirst().orElseThrow();
         assertEquals(0x3366FF, saved.trackColour);
         assertTrue(store.loadReplay(UUID_A).expandedPropIds.contains("a"), "expanded state is per-replay UI state");
     }

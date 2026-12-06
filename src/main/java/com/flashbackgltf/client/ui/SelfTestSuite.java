@@ -12,7 +12,13 @@ import com.flashbackgltf.core.asset.GltfLoadException;
 import com.flashbackgltf.core.asset.GltfLoader;
 import com.flashbackgltf.core.math.Bounds3d;
 import com.flashbackgltf.core.math.Bounds3f;
+import com.flashbackgltf.client.scene.AssetLifecycleListener;
+import com.flashbackgltf.client.scene.ClientSceneController;
+import com.flashbackgltf.client.scene.SimulatedReplayEnvironment;
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.PropScope;
+import com.flashbackgltf.core.persistence.ResolvedProp;
+import com.flashbackgltf.core.persistence.TrashedSceneBucket;
 import com.flashbackgltf.core.persistence.ReplayGltfState;
 import com.flashbackgltf.core.persistence.SidecarStore;
 import com.flashbackgltf.core.runtime.PoseEvaluator;
@@ -304,7 +310,135 @@ public final class SelfTestSuite {
                     "Ctrl+Z after landing");
             return routes + " movement routes pass through, sprint-fly safe, undo after release";
         }));
+        out.add(check("S13", "Flashback scenes: This Scene default, isolation, All Scenes, rename, delete/restore, copy",
+                () -> sceneIsolation(sandbox.resolve("m9_scenes"))));
+        out.add(check("S14", "Queued batch export: each job renders its own scene, live buckets untouched",
+                () -> batchExport(sandbox.resolve("m9_export"))));
+        out.add(check("S15", "Per-scene Ctrl+Z (glTF + Flashback recency isolated per scene)",
+                () -> perSceneUndo(sandbox.resolve("m9_undo"))));
         return new Report(Collections.unmodifiableList(out));
+    }
+
+    // ------------------------------------------------------------------ M9 Flashback scenes
+
+    static final String SCENE_UUID = "00000000-0000-4000-8000-0000000005c9";
+    static final String SCENE_BOX = "selftest_box.glb";
+
+    /** Real controllers on a simulated Flashback replay (scenes) inside {@code dir}. */
+    record SceneRig(SimulatedReplayEnvironment env, ClientSceneController scene, EditorUiController ui) {
+        java.util.Set<String> visible() {
+            java.util.Set<String> ids = new java.util.TreeSet<>();
+            for (ResolvedProp r : scene.getResolvedProps()) {
+                ids.add(r.prop().id);
+            }
+            return ids;
+        }
+
+        String add(String name) {
+            return ui.addProp(SCENE_BOX, null, new Vector3d(0, 64, 0), name);
+        }
+
+        void tick() {
+            scene.clientTick();
+        }
+    }
+
+    static SceneRig sceneRig(Path dir) throws java.io.IOException {
+        Path models = java.nio.file.Files.createDirectories(dir.resolve(ClientSceneController.MODELS_DIR));
+        java.nio.file.Files.write(models.resolve(SCENE_BOX), SelfTestAssets.offOriginBoxGlb());
+        SimulatedReplayEnvironment env = new SimulatedReplayEnvironment(dir, SCENE_UUID);
+        ClientSceneController scene = new ClientSceneController(env, AssetLifecycleListener.NONE);
+        scene.setClock(() -> 0L);
+        EditorUiController ui = new EditorUiController(() -> scene);
+        scene.clientTick();
+        require(ui.scene() != null, "simulated replay opened");
+        return new SceneRig(env, scene, ui);
+    }
+
+    static String sceneIsolation(Path dir) throws Exception {
+        SceneRig r = sceneRig(dir);
+        String a = r.add("A");
+        require(r.scene.findProp(a).scope() == PropScope.THIS_SCENE, "default scope This Scene");
+        require("Scene 1".equals(r.scene.activeSceneName()), "active Scene 1");
+        String wide = r.ui.addProp(SCENE_BOX, PropScope.ALL_SCENES, null, new Vector3d(), "set");
+        r.env.createScene("Scene 2");
+        r.tick();
+        require(r.visible().equals(java.util.Set.of(wide)), "Scene 1 prop hidden in Scene 2: " + r.visible());
+        String b = r.add("B");
+        r.env.switchTo(0);
+        r.tick();
+        require(r.visible().equals(new java.util.TreeSet<>(List.of(a, wide))), "Scene 2 prop hidden in Scene 1");
+        r.env.switchTo(1);
+        r.tick();
+        r.env.renameCurrent("Ending Cut");
+        r.tick();
+        require("Ending Cut".equals(r.scene.getSceneBuckets().get(1).nameHint), "rename -> nameHint");
+        require(r.visible().contains(b), "rename keeps props");
+        r.env.deleteCurrent();
+        r.tick();
+        List<TrashedSceneBucket> trash = r.scene.getTrashedSceneBuckets();
+        require(trash.size() == 1 && trash.get(0).props.size() == 1, "delete forever -> trash");
+        require(r.ui.restoreDeletedScene(trash.get(0)).equals(List.of(b)), "restore into Scene 1");
+        require(r.visible().contains(b) && r.visible().contains(a), "restored props visible in Scene 1");
+        r.env.createScene("Scene 2");
+        r.tick();
+        List<String> copies = r.ui.copyPropsFromScene(0);
+        require(copies.size() == 2 && !copies.contains(a) && !copies.contains(b), "copy with new ids");
+        r.scene.close();
+        return "isolation, All Scenes, rename, delete -> trash -> restore, copy " + copies.size() + " props";
+    }
+
+    static String batchExport(Path dir) throws Exception {
+        SceneRig r = sceneRig(dir);
+        String a = r.add("A");
+        r.env.createScene("Scene 2");
+        r.tick();
+        String b = r.add("B");
+        List<com.flashbackgltf.core.persistence.SceneBucket> live = r.scene.getSceneBuckets();
+        int writes = r.scene.diskWrites();
+        r.env.startExport(0);
+        r.scene.evaluateVisibleProps();
+        require(r.visible().equals(java.util.Set.of(a)), "job 1 (Scene 1) renders Scene 1 props: " + r.visible());
+        r.env.startExport(1);
+        r.scene.evaluateVisibleProps();
+        require(r.visible().equals(java.util.Set.of(b)), "job 2 (Scene 2) renders Scene 2 props: " + r.visible());
+        r.tick();
+        require(r.scene.getSceneBuckets().equals(live), "live buckets not rebound");
+        require(r.scene.getTrashedSceneBuckets().isEmpty(), "nothing trashed during export");
+        require(r.scene.diskWrites() == writes, "nothing written during export");
+        r.env.endExport();
+        r.tick();
+        require(r.visible().equals(java.util.Set.of(b)), "live scene restored after export");
+        r.scene.close();
+        return "2 queued jobs -> Scene 1 / Scene 2 props; 0 rebinds, 0 trash, 0 writes";
+    }
+
+    static String perSceneUndo(Path dir) throws Exception {
+        SceneRig r = sceneRig(dir);
+        Object scene1 = r.env.scenes().get(0);
+        String a = r.add("A");
+        require(r.ui.rename(a, "A2"), "rename");
+        r.env.createScene("Scene 2");
+        r.tick();
+        require(!r.ui.canUndo(), "Scene 2 history starts empty");
+        String b = r.add("B");
+        r.env.switchTo(0);
+        r.tick();
+        require("Rename Prop".equals(r.ui.undoLabel()), "Scene 1 history restored: " + r.ui.undoLabel());
+        require(r.ui.undo(), "undo in Scene 1");
+        r.env.switchTo(1);
+        r.tick();
+        require(r.scene.findProp(b) != null, "Scene 2 add not undone by Scene 1 Ctrl+Z");
+        long camera = HistorySeq.next();
+        FlashbackUndoTracker.recordFlashbackEdit(scene1, null, camera);
+        require(FlashbackUndoTracker.chooseUndo(r.ui.canUndo(), r.ui.peekUndoSeq(), false, EditHistory.NONE) == Side.GLTF,
+                "Scene 2 Ctrl+Z -> its own glTF add");
+        r.env.switchTo(0);
+        r.tick();
+        require(FlashbackUndoTracker.chooseUndo(r.ui.canUndo(), r.ui.peekUndoSeq(), true, camera) == Side.FLASHBACK,
+                "Scene 1 Ctrl+Z -> Scene 1 camera edit");
+        r.scene.close();
+        return "independent glTF histories; Flashback recency per scene";
     }
 
     private static void requireLoaded(GltfAsset a) {
