@@ -77,13 +77,17 @@ a key to the next one.
 
 ### `core.persistence`
 - `SidecarStore`: atomic writes (temp file + `ATOMIC_MOVE`) with 3 retry backoffs (15/50/120 ms) for AV / sync locks.
-- `ReplayGltfState` (`gltf_states/<replay-uuid>.json`): per-replay props, linked scenes, hidden shared ids, and per-replay
-  UI state (`expandedPropIds`, `trackColourOverrides`).
-- `SceneGltfState` (`gltf_scenes/<scene>.json`): Shared Scene props linked into any number of replays.
-- `SceneMerger` resolves replay props + linked scenes into `ResolvedProp`s (drops hidden / invisible shared props).
+- `ReplayGltfState` (`gltf_states/<replay-uuid>.json`, schema v2): `sceneBuckets` (per Flashback scene: `index`, `nameHint`,
+  `props`, `hiddenSharedPropIds`), `replayWideProps` (All Scenes), `trashedSceneBuckets` (deleted scenes, cap 20), linked
+  presets, and per-replay UI state (`expandedPropIds`, `trackColourOverrides`). v1 files are migrated losslessly at read
+  time; a one-time `<uuid>.json.v1.bak` backup is written on first save.
+- `SceneGltfState` (`gltf_scenes/<name>.json`): World Preset props linked into any number of replays. Keeps
+  `PRESET_SCHEMA_VERSION = 1` and the JSON key `linkedScenes` for backward compatibility.
+- `SceneBuckets`: read-only `resolveBucket` of the bucket for a scene index / name.
+- `SceneMerger` resolves scene bucket + replay-wide + linked preset props into `ResolvedProp`s (drops hidden / invisible preset props).
 - `FileStampTracker` + `FileStamp`: mtime/size polling used for hot-reload (client polls every
   `HOT_RELOAD_INTERVAL_TICKS = 10`, never while exporting).
-- `GltfJson` is the single Gson configuration (`CURRENT_SCHEMA_VERSION = 1`); `PropDefinition` is the prop POJO.
+- `GltfJson` is the single Gson configuration (`CURRENT_SCHEMA_VERSION = 2`, `PRESET_SCHEMA_VERSION = 1`); `PropDefinition` is the prop POJO.
 
 ### `client.render`
 - `GltfPipelines` / `PipelineKind`: 7 custom `Mode.TRIANGLES` pipelines (`solid`, `solid_double_sided`, `cutout`,
@@ -98,13 +102,15 @@ a key to the next one.
 
 ### `client.scene` and `client.tick`
 - `ClientSceneController`: replay open / close, loading assets and sidecars, auto-save, hot-reload,
-  `reloadAssetsOnly()`, per-prop `PosedInstance`s; implements `RenderablePropSource`.
+  `reloadAssetsOnly()`, per-prop `PosedInstance`s; implements `RenderablePropSource`. `syncScenes()` is live and bound to
+  `EditorScene` identity (scene add / delete / reorder). During `Flashback.isExporting()` it is not used: only the read-only
+  `SceneBuckets.resolveBucket` runs, because `EditorState.copy()` creates fresh `EditorScene` instances per queued export job.
 - `FlashbackTickProvider` + `FlashbackReplayEnvironment` / `LiveFlashbackStateView`: deterministic replay tick +
   partialTick (editor playhead, live playback, or Flashback's export tick incl. sub-tick positions).
 
 ### `client.ui`
 - `EditorUiController`: ImGui-free state machine (selection, edits, auto-key, transactions, camera tools).
-- `EditHistory` (+ `HistorySeq`, `FlashbackUndoTracker`): our undo/redo stack. Flashback's `EditorScene` history is
+- `EditHistory` (+ `HistorySeq`, `FlashbackUndoTracker`): our undo/redo stack, kept per scene. Flashback's `EditorScene` history is
   a closed set of serialisable actions and cannot hold ours, so `Ctrl+Z` / `Ctrl+Y` are arbitrated by recency: whichever
   history (ours or Flashback's) had the most recent entry is undone / redone. `MixinEditorScene` feeds the sequence.
 - `GizmoOverlay` + `GizmoMath`: ImGuizmo gizmos (anchored at `Bounds Center` by default so off-origin CAD/Sketchfab
@@ -127,6 +133,9 @@ All optional (`require = 0`), `try/catch` wrapped, verified by `MixinBytecodeTar
   (D) after `TimelineWindow.render`: windows, popups, hotkeys.
 - `MixinTimelineWindow`: row height, headers, keyframes, drag / box select, popups, `Add Element > 3D Object`.
 - `MixinEditorScene` (+ `EditorSceneAccessor`, `EditorSceneHistoryAccessor`): undo arbitration with Flashback.
+- `EditorStateAccessor` (`@Accessor("scenes")`) + `getSceneIndex()`: **lock-free** access to Flashback's scenes. **Hard rule:**
+  NEVER call the non-reentrant `StampedLock` methods `acquireRead` / `acquireWrite` / `getScenes` / `getCurrentScene`
+  (deadlock risk); enforced by the static bytecode scan N11.
 - `MixinCustomImGuiImplGlfw`: intercepts `shouldPassToMinecraft` and `keyCallback` so editor shortcuts (`T`/`R`/`Alt+S`,
   `Ctrl+Z`/`Y`/`Shift+Z`, `Ctrl+C`/`V`) work across QWERTY and AZERTY layouts without triggering Minecraft chat or Iris
   shader reload. **Hard rule:** both hooks run inside `GLFW.glfwPollEvents()`, outside `drawOverlayInternal()`, where
@@ -140,28 +149,34 @@ All optional (`require = 0`), `try/catch` wrapped, verified by `MixinBytecodeTar
   replays ~12k key events under a real null ImGui context with a throwing `ImAssertCallback`.
 
 ### Test contracts (`build/reports/feature-pass-matrix.txt`)
-- **Contract 1, add-on features (F01..F22)**: `FeaturePassMatrixTest`.
-- **Contract 2, Flashback non-interference (N01..N10)**: `FlashbackNonInterferenceTest`: null-context GLFW torture,
+- **Contract 1, add-on features (F01..F30)**: `FeaturePassMatrixTest` (scenes, scopes, presets, trash, per-scene undo, batch export).
+  `SimulatedReplayEnvironment` simulates Flashback scenes / queued exports headless.
+- **Contract 2, Flashback non-interference (N01..N12)**: `FlashbackNonInterferenceTest`: null-context GLFW torture,
   WASD / ZQSD / Space / Shift / Ctrl pass-through, AZERTY sprint-fly vs `Ctrl+Z`, gizmo-key coexistence, playback keys,
-  viewport clicks, native undo / redo, `editor_states/` purity, export / F1 / outside-replay, in-game self-test.
+  viewport clicks, native undo / redo, `editor_states/` purity, export / F1 / outside-replay, in-game self-test, N11 (no non-reentrant lock calls), N12.
+- In-game self-test suite S01..S15 (`SelfTestSuite`).
+- Totals: 340 JUnit tests; matrix 42/42 (30 + 12); self-test 15/15.
 
-## 4. Sidecar JSON reference (`schemaVersion: 1`)
+## 4. Sidecar JSON reference (replay state `schemaVersion: 2`, presets `schemaVersion: 1`)
 
 Located under Flashback's data folder (usually `.minecraft/flashback/`). Hand-editable; hot-reloaded.
 
 `gltf_states/<replay_uuid>.json`
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "replayUuid": "…",
   "linkedScenes": ["monde"],
-  "props": [ /* PropDefinition */ ],
-  "hiddenSharedPropIds": ["<prop id>"],
+  "sceneBuckets": [
+    { "index": 0, "nameHint": "Scene 1", "props": [ /* PropDefinition */ ], "hiddenSharedPropIds": ["<prop id>"] }
+  ],
+  "replayWideProps": [ /* PropDefinition */ ],
+  "trashedSceneBuckets": [ /* up to 20 deleted scene buckets */ ],
   "expandedPropIds": ["<prop id>"],
   "trackColourOverrides": { "<prop id>": 16711680 }
 }
 ```
-`gltf_scenes/<scene>.json`
+`gltf_scenes/<name>.json` (World Preset)
 ```json
 { "schemaVersion": 1, "sceneName": "monde", "props": [ /* PropDefinition */ ] }
 ```
@@ -172,7 +187,7 @@ Located under Flashback's data folder (usually `.minecraft/flashback/`). Hand-ed
 `transformKeyframes`, `visibilityKeyframes`, `nodeRotationTracks` (joint name -> Euler-degree keys), optional UI data
 `trackColour`, `collapsed` (legacy; migrated into `expandedPropIds`). Keyframes carry a tick, a value and an
 `InterpolationMode` name (`STEP`, `LINEAR`, `SMOOTH`, `EASE_IN`, `EASE_OUT`, `EASE_IN_OUT`). Per-replay UI state
-(expansion, colour override) never touches shared scene files. Always go through `GltfJson`; unknown fields are tolerated.
+(expansion, colour override) never touches preset files. Always go through `GltfJson`; unknown fields are tolerated.
 
 ## 5. Roadmap - V2: async background asset streaming
 
@@ -202,7 +217,7 @@ image decode block the first frame (a 45 MB rigged zip is one visible hitch). Es
 
 **Pitfalls**
 - Preserve the **no-reload-thrash invariant**: `ClientSceneController` retains assets referenced by hidden or unmerged
-  Shared Scene props across `rebuild()` passes so expanded UI rows never trigger eviction/reload loops during drags. Keep
+  World Preset props across `rebuild()` passes so expanded UI rows never trigger eviction/reload loops during drags. Keep
   the same retention set when moving loads to `AssetLoadService`, and never trigger synchronous disk loads from UI paths.
 - `GltfAsset` / `PoseEvaluator` must be effectively immutable after construction (futures give happens-before).
 - Native memory: `DynamicTexture` keeps its CPU `NativeImage` (64 MB per 4K RGBA); close on every discard path.

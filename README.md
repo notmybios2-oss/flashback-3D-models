@@ -18,7 +18,9 @@ Minecraft Flashback replays, timeline keyframes, ImGuizmo gizmos, skeletal / rig
 - **Skeletal / rigged animation**: plays embedded glTF clips and skinned meshes, plus per-bone timeline keys
 - **Camera alignment**: Snap to Camera, Place in Front, Face Camera, Aim at Camera, Focus Camera on Prop
 - **Unified undo / redo** that cooperates with Flashback's own undo
-- **Shared Scene** (`Monde`) props for multi-POV edits, or per-replay props
+- **Native Flashback Scenes**: props default to **This Scene ("<active scene>")** and follow Flashback's scene switcher;
+  optionally **All Scenes (This Replay)**, or reusable cross-replay **World Presets** (backed by `gltf_scenes/<name>.json`)
+  for multi-POV edits
 - **Iris** shader packs: props are lit by the world and cast shadows
 - PBR metallic-roughness materials (spec-gloss fallback), alpha mask / blend, emissive
 - Auto-save, hot-reload of edited models, and **deterministic export** (no wall clock, no randomness)
@@ -46,7 +48,7 @@ Minecraft Flashback replays, timeline keyframes, ImGuizmo gizmos, skeletal / rig
 
 1. Open a replay in Flashback's editor.
 2. On the timeline click **Add Element > 3D Object**, pick a model (use the search filter), name it, choose a scope
-   (**This Replay** or **Shared Scene**) and a placement (**Click in Viewport** or **At Camera Front**).
+   (**This Scene**, **All Scenes (This Replay)** or **World Preset**) and a placement (**Click in Viewport** or **At Camera Front**).
 3. Click the object in the viewport to select it; **right-click** it for the full context menu (Auto-Key, Camera tools,
    Drop to Ground, Copy / Paste Transform, clip picker, keyframes).
 4. Use the gizmo: `T` translate, `R` rotate, `Alt+S` scale (plain `S` also scales while the mouse is over the gizmo
@@ -77,6 +79,12 @@ fires (so AZERTY `Z` + `Ctrl` sprint-flies instead of undoing).
 
 Requires JDK 25. Everything else (Gradle 9.2.1 via the wrapper, Minecraft, Fabric, Flashback and Iris from Modrinth
 Maven) resolves automatically. To compile against local jars instead, add `-Pprism_mods_dir=<instance>/.minecraft/mods`.
+
+## Automated verification
+
+- 340 JUnit tests
+- 42/42 dual-contract matrix: 30 feature checks (F01..F30) + 12 non-interference checks (N01..N12)
+- 15/15 in-game self-test (`glTF > Run Automated Self-Test`)
 
 ## Documentation
 

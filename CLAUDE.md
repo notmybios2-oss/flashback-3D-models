@@ -42,6 +42,10 @@ Flashback and Iris resolve automatically from Modrinth Maven (`maven.modrinth:*`
 - `com.flashbackgltf.mixin.*`: fail-safe hooks (`require = 0`, `try/catch (RuntimeException | LinkageError)`).
   After any mixin change `MixinBytecodeTargetTest` must pass against the real Flashback / Minecraft / Iris classes.
 - Prop data lives in our own sidecars (`gltf_states/`, `gltf_scenes/`); never write into Flashback's `editor_states`.
+- Sidecars: `ReplayGltfState` schema v2 (`sceneBuckets`, `replayWideProps`, `trashedSceneBuckets`; v1 migrated at read time,
+  `.v1.bak` on first save); World Presets in `gltf_scenes/` keep `PRESET_SCHEMA_VERSION = 1`.
+- Flashback scene access is lock-free (`EditorStateAccessor` + `getSceneIndex()`). NEVER call the non-reentrant
+  `StampedLock` methods `acquireRead` / `acquireWrite` / `getScenes` / `getCurrentScene` (bytecode scan N11).
 - Rendering is deterministic: everything is a function of `tick + partialTick`.
 
 ## Conventions

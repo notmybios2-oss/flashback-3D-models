@@ -13,7 +13,7 @@ Contents
 5. [Viewport: picking and gizmos](#5-viewport-picking-and-gizmos)
 6. [3D Object Properties window](#6-3d-object-properties-window)
 7. [Embedded glTF animations vs timeline keyframes](#7-embedded-gltf-animations-vs-timeline-keyframes)
-8. [Scopes: This Replay vs Shared Scene (multi-POV)](#8-scopes-this-replay-vs-shared-scene)
+8. [Scopes: This Scene, All Scenes and World Presets (multi-POV)](#8-scopes-this-scene-all-scenes-and-world-presets)
 9. [Lighting modes and Iris shaders](#9-lighting-modes-and-iris-shaders)
 10. [Saving, hot-reload and Reload glTF Models](#10-saving-hot-reload-and-reload-gltf-models)
 11. [Exporting videos (determinism)](#11-exporting-videos-determinism)
@@ -84,7 +84,7 @@ The **Add 3D Object** dialog has these fields:
 |--------|---------|
 | Model  | A file from `gltf_models/`. Type in the **Filter models...** box to search the list. Zip archives with several models list one entry per model (`pack.zip!/model.glb`). Use **Refresh** after copying new files. |
 | Name   | The display name on the timeline. It defaults to the file name. |
-| Scope  | **This Replay** (only this replay) or **Shared Scene (Cross-Replay)**, which stores the object in a named scene file that other replays can link. See [section 8](#8-scopes-this-replay-vs-shared-scene). |
+| Scope  | **This Scene ("<name>")** (default), **All Scenes (This Replay)**, or **World Preset (Cross-Replay)**, which stores the object in a named preset file that other replays can link. See [section 8](#8-scopes-this-scene-all-scenes-and-world-presets). |
 | Place  | **Click in Viewport**: after **Create**, a crosshair preview follows the mouse over the world. Left-click places the object on the block surface under the cursor (or 4 blocks ahead in the sky). Right-click or `Esc` cancels. **At Camera Front**: the object is placed 4 blocks in front of the camera right away. |
 
 The new object is selected and gets its own row on the timeline, right above **Add Element**.
@@ -95,14 +95,14 @@ flashback-gltf adds **native rows** to Flashback's timeline (no separate window)
 has one **parent row**:
 
 ```
- >  [cube] Lobby Cam [Shared: monde]        [tune] [eye] [+]
+ >  [cube] Lobby Cam [Preset: monde]        [tune] [eye] [+]
 ```
 
 | Element | Action |
 |---------|--------|
 | Chevron `>` / `v` | Collapse or expand the object's sub-rows (remembered per object). |
 | Cube icon + name | Click: select the object (gizmo and outline in the viewport). Double-click: rename inline (`Enter` to confirm, `Esc` to cancel). Right-click: the track menu. |
-| `[Shared: <scene>]` | Shown when the object lives in a shared scene. |
+| `[Scene: <name>]` / `[All Scenes]` / `[Preset: <name>]` | Scope badge, see [section 8](#8-scopes-this-scene-all-scenes-and-world-presets). |
 | Tune icon | Opens **3D Object Properties** for this object. |
 | Eye icon | Shows or hides the object (for shared objects hidden in this replay, it unhides them). |
 | `+` | Adds or updates a **Transform** keyframe at the playhead with the object's current transform. |
@@ -150,15 +150,15 @@ are dimmed when the object is hidden.
 
 Interpolation choices are `Hold`, `Linear`, `Smooth`, `Ease In`, `Ease Out` and `Ease In-Out`. `Smooth`
 rotations flow continuously through interior keys. The empty-lane right-click popup adds a key on that row at
-the clicked tick. Each replay remembers its own row collapse state and track colours, so editing a shared object
-never rewrites the shared scene file.
+the clicked tick. Each replay remembers its own row collapse state and track colours, so editing a preset object
+never rewrites the preset file.
 
 ### Track menu (right-click a name)
 
 **Properties...**, **Rename**, **Set Track Colour** (tints the row and name; **Reset to default**),
-**Move Scope** (to This Replay, an existing shared scene, or a new one), **Duplicate**,
-**Clear Keyframes**, **Hide in This Replay** / **Unhide** (shared objects), and **Delete**
-(or **Delete from Shared Scene**).
+**Move to This Scene (<name>)**, **Move to All Scenes (This Replay)**, **Promote to World Preset...**, **Duplicate**,
+**Clear Keyframes**, **Hide in This Scene** / **Unhide** (preset objects), and **Delete**
+(or **Delete from World Preset**).
 
 flashback-gltf never registers custom keyframe types with Flashback. Your
 `editor_states/<uuid>.json` stays exactly as Flashback wrote it, and the replay still opens
@@ -245,7 +245,7 @@ letter. The window contains:
 - **Material & Lighting**: texture filter (`NEAREST` / `LINEAR`), light mode (see
   [section 9](#9-lighting-modes-and-iris-shaders)), **Cast shadow (Iris)**, emissive strength
 - **Embedded glTF Animation**: see [section 7](#7-embedded-gltf-animations-vs-timeline-keyframes)
-- **Scope**: Duplicate, Move to Shared Scene / Move to This Replay, Hide in This Replay, Delete
+- **Scope**: Duplicate, Move to This Scene / All Scenes / World Preset, Hide in This Scene, Delete
 - **Camera tools** (Snap to Camera, Focus Camera, Face Camera, Face Upright, Aim at Camera), **Drop to Ground**,
   **Copy / Paste Transform**, **Auto-Key**
 - **Add 3D Object...**, **Reload glTF Models**, **Undo** / **Redo**
@@ -275,28 +275,40 @@ the model contains no clips, the section shows *"No embedded animations in this 
 The two combine: **Bone keys are added on top of the clip pose**. For example, you can play a
 "idle" clip and additionally aim a camera head with `Bone: b_yaw` keys.
 
-## 8. Scopes: This Replay vs Shared Scene
+## 8. Scopes: This Scene, All Scenes and World Presets
 
-Every object lives in exactly one place:
+Every object lives in exactly one place. flashback-gltf follows Flashback's native **Scenes**.
 
-- **This Replay**: stored in `gltf_states/<replay-uuid>.json` and only visible in this replay.
-- **Shared Scene (Cross-Replay)**: stored in `gltf_scenes/<scene>.json`. Each replay keeps a list
-  of **linked scenes**, and every replay that links a scene shows its objects.
+| Scope | Badge | Behaviour |
+|-------|-------|-----------|
+| **This Scene ("<name>")** (default) | `[Scene: <name>]` | Visible only in that Flashback scene. Switches automatically with Flashback's scene switcher. |
+| **All Scenes (This Replay)** | `[All Scenes]` | Visible in every scene of this replay. |
+| **World Preset (Cross-Replay)** | `[Preset: <name>]` | Stored in `gltf_scenes/<name>.json`; every replay that links the preset shows its objects. **Hide in This Scene** hides a preset object in one scene only. |
+
+**Moving between scopes** (track menu): **Move to This Scene (<name>)**, **Move to All Scenes (This Replay)**
+and **Promote to World Preset...**.
+
+**Copy 3D Objects from Scene** lists the other scenes as `<name> (N)` and copies their objects into the active scene.
+It is also offered in **Add 3D Object** when the active scene is empty.
+
+**Restore Deleted Scene Props**: when Flashback's **Delete forever** deletes a scene that has 0 vanilla tracks, its
+3D objects are kept in a trash (up to 20 deleted scenes) and you get the notice
+`Scene '<n>' deleted - N 3D object(s) saved in glTF -> Restore Deleted Scene Props`. The menu entry lists
+`<name> (N objects)`.
+
+**Undo**: `Ctrl+Z` / `Ctrl+Y` history is isolated per scene. **Export**: queued batch exports of different scenes each
+render their own scene's objects.
 
 **Multi-POV workflow** (the same event recorded from several players' points of view):
 
-1. In replay A, add the set dressing (props, cameras, signs) with **Shared Scene**, scene name
-   e.g. `monde`.
-2. In replay B, add any object to scene `monde` (or move one there). The scene is linked
+1. In replay A, add the set dressing (props, cameras, signs) and **Promote to World Preset...**, e.g. `monde`.
+2. In replay B, add any object to preset `monde` (or move one there). The preset is linked
    automatically, and every `monde` object appears in replay B at the same world position, with
    the same keyframes.
-3. Edits made from any linked replay update the shared file, so all POVs stay consistent.
-4. If a shared object should not appear in one POV, use **Hide in This Replay**. Only that replay
-   stores the hidden flag.
+3. Edits made from any linked replay update the preset file, so all POVs stay consistent.
+4. If a preset object should not appear in one scene, use **Hide in This Scene**.
 
-Scene names may contain letters, digits, `_`, `-` and `.`. Note: Flashback's own "Scene 1",
-"Scene 2"... tabs are timeline scenes inside one replay and are unrelated to flashback-gltf shared
-scenes.
+Preset names may contain letters, digits, `_`, `-` and `.`.
 
 ## 9. Lighting modes and Iris shaders
 
@@ -362,10 +374,10 @@ All paths are relative to Flashback's data folder (usually `.minecraft/flashback
 | Path | Content |
 |------|---------|
 | `gltf_models/` | Your model files (`.glb`, `.gltf`, `.zip`). |
-| `gltf_states/<replay-uuid>.json` | Per-replay objects, linked scenes, and shared objects hidden in this replay. |
-| `gltf_scenes/<scene>.json` | Shared-scene objects. |
+| `gltf_states/<replay-uuid>.json` | Per-scene objects, all-scenes objects, linked presets, hidden preset objects, and deleted-scene trash. |
+| `gltf_scenes/<name>.json` | World Preset objects. |
 
-The JSON files are human-readable (`schemaVersion: 1`). Each object stores its model path,
+The JSON files are human-readable (`schemaVersion: 2` for replay state; v1 files are migrated automatically and backed up once as `<uuid>.json.v1.bak`). Each object stores its model path,
 transform, material and lighting settings, embedded-clip settings, keyframes, and optional
 timeline UI data (`trackColour`, `collapsed`). Older files without those UI fields still load with
 defaults. Positions are stored in double precision.
