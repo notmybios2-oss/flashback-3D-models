@@ -13,8 +13,10 @@ logs/
 
 # Agent workspaces and local-only Claude state
 .worktrees/
-.claude/scratch/
-.claude/settings.local.json
+.claude/
+/AGENTS.md
+/CLAUDE.md
+/scripts/
 
 # Local-only inputs: third-party test archives (optional; tests skip when absent) and machine settings
 /test_models/

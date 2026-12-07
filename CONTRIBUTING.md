@@ -1,7 +1,7 @@
 # Contributing to Flashback-glTF
 
 Thanks for helping! This project is MIT licensed. Please read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-for the design and [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md) if you use an AI coding agent.
+for the package layout and design rules before opening a pull request.
 
 ## Prerequisites
 - **JDK 25** (set `JAVA_HOME`, or let Gradle's toolchain detection find it).
@@ -36,7 +36,6 @@ If you need Minecraft in a feature, put the logic in `core` behind a plain inter
 - English only (code, comments, UI text, docs, commits). UTF-8 without BOM, LF endings.
 - 4-space indentation, no wildcard imports, small focused classes, no steady-state allocation in per-frame core paths.
 - Determinism: derive everything from `tick + partialTick`; no wall clock, no randomness.
-- PowerShell scripts in `scripts/` must be pure 7-bit ASCII (`scripts/Test-Harness.ps1` checks it).
 
 ## Pull request checklist
 - [ ] `./gradlew build test --warning-mode all` passes with 0 failures and 0 warnings
