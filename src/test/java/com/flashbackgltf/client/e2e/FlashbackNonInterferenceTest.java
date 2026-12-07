@@ -8,6 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.flashbackgltf.client.config.GltfClientConfig;
+import com.flashbackgltf.client.config.GltfSettingsScreen;
+import com.flashbackgltf.client.config.KeybindCapture;
 import com.flashbackgltf.client.scene.AssetLifecycleListener;
 import com.flashbackgltf.client.scene.ClientSceneController;
 import com.flashbackgltf.client.scene.SimulatedReplayEnvironment;
@@ -28,6 +31,9 @@ import com.flashbackgltf.client.ui.SelfTestAssets;
 import com.flashbackgltf.client.ui.SelfTestSuite;
 import com.flashbackgltf.client.ui.UiHeadlessAccess;
 import com.flashbackgltf.core.math.Bounds3f;
+import com.flashbackgltf.core.persistence.GltfConfigIo;
+import com.flashbackgltf.core.persistence.GltfUserConfig;
+import com.flashbackgltf.core.persistence.GltfUserConfig.ActionSlot;
 import com.flashbackgltf.core.timeline.InterpolationMode;
 import imgui.moulberry90.ImGui;
 import java.io.IOException;
@@ -63,7 +69,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Contract 2: the add-on never interferes with Flashback's expected behaviour ({@code N01..N12}).
+ * Contract 2: the add-on never interferes with Flashback's expected behaviour ({@code N01..N13}).
  * Drives the REAL GLFW-time entry points of {@link GltfEditorUi} (the ones {@code MixinCustomImGuiImplGlfw}
  * calls from {@code glfwPollEvents()}), the pure {@link EditorKeyRouter}, and real native Dear ImGui with
  * no current context ({@code GImGui == NULL}) and a lethal assertion trap.
@@ -72,6 +78,7 @@ class FlashbackNonInterferenceTest {
 
     // GLFW key codes
     static final int W = 87, A = 65, S = 83, D = 68, Z = 90, Q = 81, T = 84, R = 82, C = 67, V = 86, Y = 89, G = 71;
+    static final int P = 80, K = 75, KEY_4 = 52;
     static final int SPACE = 32, ESCAPE = 256, RIGHT = 262, LEFT = 263, DOWN = 264, UP = 265, F1 = 290, F12 = 301;
     static final int LSHIFT = 340, LCTRL = 341;
     static final int PRESS = EditorKeyRouter.PRESS, REPEAT = EditorKeyRouter.REPEAT, RELEASE = EditorKeyRouter.RELEASE;
@@ -100,6 +107,7 @@ class FlashbackNonInterferenceTest {
     @AfterEach
     void resetEditorInput() {
         GltfEditorUi.onGlfwInactive();
+        GltfClientConfig.setForTesting(GltfUserConfig.DEFAULTS);
     }
 
     // ------------------------------------------------------------------ GLFW event helpers
@@ -135,6 +143,8 @@ class FlashbackNonInterferenceTest {
             @Override public void paste() { out.add("PASTE"); }
             @Override public void gizmo(GizmoOp op) { out.add(op.name()); }
             @Override public void toggleInspector() { out.add("INSPECTOR"); }
+            @Override public void toggleSpace() { out.add("SPACE"); }
+            @Override public void togglePivot() { out.add("PIVOT"); }
         });
         return out;
     }
@@ -257,7 +267,8 @@ class FlashbackNonInterferenceTest {
             String router = "com/flashbackgltf/client/ui/EditorKeyRouter";
             String mixin = "com/flashbackgltf/mixin/MixinCustomImGuiImplGlfw";
             Map<String, ClassModel> classes = new HashMap<>();
-            for (String c : List.of(ui, router, router + "$KeyContext", "com/flashbackgltf/client/ui/FrameInputSnapshot", mixin)) {
+            for (String c : List.of(ui, router, router + "$KeyContext", "com/flashbackgltf/client/ui/FrameInputSnapshot", mixin,
+                    "com/flashbackgltf/client/config/GltfClientConfig")) {
                 classes.put(c, classModel(c));
             }
             Set<String> visited = new HashSet<>();
@@ -390,7 +401,7 @@ class FlashbackNonInterferenceTest {
             assertEquals(0, router().queued(), "no undo queued while flying");
             assertEquals(List.of(), drain(100));
             // mouse grabbed (isMovingCamera): never an editor key
-            KeyContext grabbed = new KeyContext(CAPTURE, true, false, 'G');
+            KeyContext grabbed = new KeyContext(CAPTURE, true, false, GltfUserConfig.DEFAULTS);
             for (boolean held : new boolean[] {false, true}) {
                 assertNull(EditorKeyRouter.classify(grabbed, W, "z", true, held, false, true, false));
                 assertNull(EditorKeyRouter.classify(grabbed, S, "s", true, held, false, false, false));
@@ -407,35 +418,109 @@ class FlashbackNonInterferenceTest {
 
     // ------------------------------------------------------------------ N04
 
+    static String lower(int key) {
+        return key >= 'A' && key <= 'Z' ? String.valueOf((char) Character.toLowerCase(key)) : null;
+    }
+
     @Test
     void n04GizmoShortcutsCoexistWithMovement() throws Exception {
-        check("N04", "T / R / Alt+S switch gizmo; plain S flies unless over gizmo/panel", () -> {
-            selectSnapshot(SELECTED);
-            assertTrue(press(T, "t", false, false, false, false), "T");
-            release(T, "t", false);
-            assertTrue(press(R, "r", false, false, false, false), "R");
-            release(R, "r", false);
-            assertTrue(press(S, "s", true, false, false, true), "Alt+S in the open viewport");
-            release(S, "s", true);
-            assertFalse(press(S, "s", true, false, false, false), "plain S = fly backwards in the open viewport");
-            release(S, "s", true);
-            assertEquals(List.of("TRANSLATE", "ROTATE", "SCALE"), drain(200));
-            selectSnapshot(CAPTURE); // hovering the gizmo / focusing the Properties window
-            assertTrue(press(S, "s", true, false, false, false), "plain S over the gizmo / Properties");
-            release(S, "s", true);
-            assertEquals(List.of("SCALE"), drain(201));
-            // no prop selected: T / R / S / Alt+S all stay Minecraft's
-            selectSnapshot(new FrameInputSnapshot(true, false, false, false, true, false, false));
-            for (int k : new int[] {T, R, S}) {
-                assertFalse(press(k, null, k == S, false, false, false));
-                release(k, null, k == S);
-                assertFalse(press(k, null, k == S, false, false, true));
-                release(k, null, k == S);
+        check("N04", "Bare T/R/S/W/P/G never glTF keys; only Alt+<bound> (rebindable) fires", () -> {
+            int[] tools = {T, R, S, W, P, G};
+            // (a) bare keys: null under every selection / capture / movement / held combination (+ Shift)
+            int bare = 0;
+            for (boolean selected : new boolean[] {false, true}) {
+                for (boolean capture : new boolean[] {false, true}) {
+                    FrameInputSnapshot snap = new FrameInputSnapshot(true, false, false, selected, capture, true, true);
+                    for (int k : tools) {
+                        for (String name : new String[] {lower(k), null}) {
+                            for (boolean movement : new boolean[] {false, true}) {
+                                for (boolean held : new boolean[] {false, true}) {
+                                    for (boolean shift : new boolean[] {false, true}) {
+                                        assertNull(EditorKeyRouter.classify(KeyContext.of(snap, false), k, name, movement,
+                                                held, shift, false, false), "bare " + (char) k);
+                                        bare++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    selectSnapshot(snap);
+                    for (int k : tools) {
+                        assertFalse(press(k, lower(k), k == S || k == W, false, false, false), "live bare " + (char) k);
+                        release(k, lower(k), k == S || k == W);
+                    }
+                }
             }
-            assertEquals(EditorShortcut.GIZMO_SCALE, EditorKeyRouter.classify(KeyContext.of(SELECTED, false, 'G'),
-                    S, "s", true, false, false, false, true));
-            assertEquals("Gizmo: Scale (Alt+S / S)", EditorKeyRouter.gizmoOverlay(GizmoOp.SCALE));
-            return "viewport: T/R/Alt+S switch, S flies; over gizmo/panel: S = Scale; no selection: all pass";
+            assertEquals(0, router().queued(), "no bare key queued");
+            // (b) defaults: Alt+T / R / S / W / P with a selection, Alt+G even without one
+            selectSnapshot(SELECTED);
+            for (int k : tools) {
+                assertTrue(press(k, lower(k), k == S || k == W, false, false, true), "Alt+" + (char) k);
+                release(k, lower(k), k == S || k == W);
+            }
+            assertEquals(List.of("TRANSLATE", "ROTATE", "SCALE", "SPACE", "PIVOT", "INSPECTOR"), drain(200));
+            selectSnapshot(new FrameInputSnapshot(true, false, false, false, false, false, false));
+            assertTrue(press(G, "g", false, false, false, true), "Alt+G without a selection");
+            release(G, "g", false);
+            for (int k : new int[] {T, R, S, W, P}) {
+                assertFalse(press(k, lower(k), false, false, false, true), "Alt+" + (char) k + " without a selection");
+                release(k, lower(k), false);
+            }
+            assertEquals(List.of("INSPECTOR"), drain(201));
+            // unmatched Alt chords pass through (Alt+Q, Alt+F4, Alt+1, bare Alt)
+            selectSnapshot(SELECTED);
+            for (int k : new int[] {Q, F1 + 3, 49, 342}) {
+                assertFalse(press(k, lower(k), false, false, false, true), "unmatched Alt+" + k);
+                release(k, lower(k), false);
+            }
+            // (c) custom rebinds through the live config: Translate -> K, Scale -> 4, Rotate unbound
+            GltfUserConfig custom = GltfUserConfig.DEFAULTS.withActionKey(ActionSlot.TRANSLATE, "K").config()
+                    .withActionKey(ActionSlot.SCALE, "4").config().withActionKey(ActionSlot.ROTATE, "").config();
+            GltfClientConfig.setForTesting(custom);
+            assertTrue(press(K, "k", false, false, false, true), "Alt+K");
+            release(K, "k", false);
+            assertTrue(press(KEY_4, "4", false, false, false, true), "Alt+4 (QWERTY)");
+            release(KEY_4, "4", false);
+            assertTrue(press(KEY_4, "'", false, false, false, true), "Alt+4 (AZERTY prints ')");
+            release(KEY_4, "'", false);
+            for (int k : new int[] {T, R, S}) {
+                assertFalse(press(k, lower(k), false, false, false, true), "old Alt+" + (char) k + " after rebind");
+                release(k, lower(k), false);
+            }
+            assertEquals(List.of("TRANSLATE", "SCALE", "SCALE"), drain(202));
+            assertEquals("Gizmo: Translate (Alt+K)", EditorKeyRouter.gizmoOverlay(GizmoOp.TRANSLATE, custom));
+            assertEquals("Gizmo: Rotate (Unbound)", EditorKeyRouter.gizmoOverlay(GizmoOp.ROTATE, custom));
+            assertEquals("Gizmo: Scale (Alt+S)", EditorKeyRouter.gizmoOverlay(GizmoOp.SCALE, GltfUserConfig.DEFAULTS));
+            // (d) AZERTY: Translate bound to Z fires on the physical AZERTY Z (GLFW 87, name "z"), not on GLFW 90 ("w")
+            GltfUserConfig azerty = GltfUserConfig.DEFAULTS.withActionKey(ActionSlot.TRANSLATE, "Z").config();
+            KeyContext az = KeyContext.of(SELECTED, false, azerty);
+            assertEquals(EditorShortcut.GIZMO_TRANSLATE, EditorKeyRouter.classify(az, W, "z", true, false, false, false, true));
+            assertEquals(EditorShortcut.TOGGLE_SPACE, EditorKeyRouter.classify(az, Z, "w", false, false, false, false, true));
+            // (e) AltGr (Ctrl+Alt) and Alt+Shift never match, for every letter and digit
+            int altGr = 0;
+            for (int k = 48; k <= 90; k++) {
+                for (boolean[] m : new boolean[][] {{false, true}, {true, false}, {true, true}}) {
+                    assertNull(EditorKeyRouter.classify(KeyContext.of(CAPTURE, false), k, lower(k), false, false, m[0], m[1],
+                            true), "AltGr/Alt+Shift " + k);
+                    altGr++;
+                }
+            }
+            // (f) text input or an active keybind capture suppresses every Alt+<bound>
+            for (FrameInputSnapshot snap : new FrameInputSnapshot[] {
+                    new FrameInputSnapshot(true, true, false, true, false, false, false),
+                    new FrameInputSnapshot(true, false, false, true, false, false, false, true)}) {
+                for (int k : tools) {
+                    assertNull(EditorKeyRouter.classify(KeyContext.of(snap, false), k, lower(k), false, false, false, false, true));
+                }
+            }
+            GltfClientConfig.setForTesting(GltfUserConfig.DEFAULTS);
+            selectSnapshot(new FrameInputSnapshot(true, false, false, true, false, false, false, true));
+            assertTrue(press(K, "k", false, false, false, false), "capture: the key goes to ImGui, not Minecraft");
+            assertFalse(press(342, null, false, false, false, true), "capture: lone Alt still passes");
+            assertEquals(0, router().queued(), "capture: no shortcut queued");
+            assertEquals('K', router().pollCapture(), "capture: layout-aware key recorded");
+            return bare + " bare routes null; Alt+T/R/S/W/P/G drained; rebind K/4/unbound, AZERTY Z, " + altGr
+                    + " AltGr/Alt+Shift null; text input + capture suppress";
         });
     }
 
@@ -455,7 +540,7 @@ class FlashbackNonInterferenceTest {
                             assertFalse(event(key, null, REPEAT, movement, m[0], m[1], m[2]), "repeat " + key);
                             release(key, null, movement);
                             for (boolean held : new boolean[] {false, true}) {
-                                assertNull(EditorKeyRouter.classify(KeyContext.of(snap, false, 'G'), key, null, movement, held,
+                                assertNull(EditorKeyRouter.classify(KeyContext.of(snap, false), key, null, movement, held,
                                         m[0], m[1], m[2]));
                             }
                             routes += 2;
@@ -770,6 +855,99 @@ class FlashbackNonInterferenceTest {
             assertEquals(asserts, HeadlessImGuiBootstrap.assertionCount(), "0 GImGui == NULL assertions");
             return "editor_states never created (absent) / byte-identical (present); writes only " + ours
                     + "; movement + null-context clean";
+        });
+    }
+
+    // ------------------------------------------------------------------ N13 settings UI isolation (M10)
+
+    static final String MODMENU_API = "com/flashbackgltf/client/compat/FlashbackGltfModMenuApi";
+
+    /** Every UTF-8 constant of a class (class names, descriptors, strings). */
+    static List<String> utf8(ClassModel cm) {
+        List<String> out = new ArrayList<>();
+        for (var e : cm.constantPool()) {
+            if (e instanceof java.lang.classfile.constantpool.Utf8Entry u) {
+                out.add(u.stringValue());
+            }
+        }
+        return out;
+    }
+
+    @Test
+    void n13SettingsUiIsolatedFromImGuiAndModMenu() throws Exception {
+        check("N13", "Settings screen / ModMenu: 0 ImGui/Flashback refs, ModMenu isolated", () -> {
+            Path root = FeaturePassMatrixTest.mainClassesRoot();
+            List<String> imguiOffenders = new ArrayList<>();
+            List<String> modmenuOffenders = new ArrayList<>();
+            int isolated = 0;
+            int scanned = 0;
+            boolean apiRefsModMenu = false;
+            try (Stream<Path> files = Files.walk(root.resolve("com/flashbackgltf"))) {
+                for (Path p : files.filter(x -> x.toString().endsWith(".class")).sorted().toList()) {
+                    ClassModel cm = ClassFile.of().parse(Files.readAllBytes(p));
+                    String name = cm.thisClass().asInternalName();
+                    List<String> pool = utf8(cm);
+                    scanned++;
+                    boolean settingsUi = name.startsWith("com/flashbackgltf/client/config/") || name.equals(MODMENU_API)
+                            || name.startsWith(MODMENU_API + "$");
+                    if (settingsUi) {
+                        isolated++;
+                        for (String u : pool) {
+                            if (u.contains("imgui/") || u.contains("com/moulberry/flashback/")) {
+                                imguiOffenders.add(name + ": " + u);
+                            }
+                        }
+                    }
+                    boolean mm = pool.stream().anyMatch(u -> u.contains("com/terraformersmc/modmenu/"));
+                    if (name.equals(MODMENU_API)) {
+                        apiRefsModMenu = mm;
+                    } else if (mm) {
+                        modmenuOffenders.add(name);
+                    }
+                }
+            }
+            assertEquals(List.of(), imguiOffenders, "settings UI must load with GImGui == NULL / no Flashback");
+            assertEquals(List.of(), modmenuOffenders, "only FlashbackGltfModMenuApi may reference ModMenu");
+            assertTrue(apiRefsModMenu, "positive control: FlashbackGltfModMenuApi implements ModMenuApi");
+            assertTrue(isolated >= 4, "settings classes scanned: " + isolated);
+            ClassModel screen = classModel("com/flashbackgltf/client/config/GltfSettingsScreen");
+            assertEquals("net/minecraft/client/gui/screens/options/OptionsSubScreen", screen.superclass().get().asInternalName());
+
+            // (c) no replay, no editor, GImGui == NULL: load / edit / capture / save the settings
+            Path cfgFile = dir.resolve("config").resolve(GltfClientConfig.FILE_NAME);
+            int asserts = HeadlessImGuiBootstrap.assertionCount();
+            List<String> log = new ArrayList<>();
+            Runnable titleScreen = () -> {
+                GltfClientConfig.init(cfgFile);
+                KeybindCapture cap = new KeybindCapture();
+                cap.begin(ActionSlot.ROTATE);
+                GltfUserConfig c = GltfSettingsScreen.KeyInput.apply(cap, GltfClientConfig.get(), 342, null); // lone Alt
+                c = GltfSettingsScreen.KeyInput.apply(cap, c, T, "t"); // T taken by Translate -> moves
+                log.add(cap.status());
+                cap.begin(ActionSlot.SCALE);
+                c = GltfSettingsScreen.KeyInput.apply(cap, c, 256, null); // Escape cancels
+                cap.begin(ActionSlot.TOGGLE_PIVOT);
+                c = GltfSettingsScreen.KeyInput.apply(cap, c, 261, null); // Delete unbinds
+                GltfClientConfig.update(c);
+                GltfClientConfig.resetToDefaults();
+                GltfClientConfig.update(c);
+            };
+            if (HeadlessImGuiBootstrap.ensure() == null) {
+                HeadlessImGuiBootstrap.withNullContext(titleScreen);
+            } else {
+                titleScreen.run();
+            }
+            assertEquals(asserts, HeadlessImGuiBootstrap.assertionCount(), "0 GImGui == NULL assertions");
+            GltfUserConfig saved = GltfConfigIo.load(cfgFile);
+            assertEquals("T", saved.keyRotate());
+            assertEquals("", saved.keyTranslate(), "conflicting Translate unbound");
+            assertEquals("S", saved.keyScale(), "Escape kept Scale");
+            assertEquals("", saved.keyTogglePivot(), "Delete unbound Pivot");
+            assertEquals(saved, GltfClientConfig.get());
+            assertTrue(log.get(0).contains("Unbound conflicting shortcut: Translate Gizmo"), log.get(0));
+            assertNull(GltfClientConfig.lastSaveError());
+            return scanned + " classes: " + isolated + " settings/ModMenu classes with 0 imgui/flashback refs, ModMenu only in"
+                    + " FlashbackGltfModMenuApi; title-screen edit+save with GImGui == NULL OK";
         });
     }
 }

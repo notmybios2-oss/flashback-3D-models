@@ -19,3 +19,5 @@ logs/
 # Local-only inputs: third-party test archives (optional; tests skip when absent) and machine settings
 /test_models/
 /local.properties
+# Local-only artwork drafts (Modrinth cover / illustrations); the shipped icon lives in src/main/resources
+/images/

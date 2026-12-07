@@ -1,5 +1,7 @@
 package com.flashbackgltf.client.scene;
 
+import com.flashbackgltf.client.config.GltfClientConfig;
+import com.flashbackgltf.core.persistence.GltfUserConfig;
 import com.flashbackgltf.core.asset.GltfAsset;
 import com.flashbackgltf.core.asset.GltfLoadException;
 import com.flashbackgltf.core.asset.GltfLoader;
@@ -63,7 +65,7 @@ import org.slf4j.LoggerFactory;
  * Assets are released only on replay close / switch, {@link #reloadAssetsOnly()}, {@link #reloadNow()},
  * a file-stamp change (hot-reload) or when no prop references the path any more.
  *
- * <p><b>Hot-reload.</b> Every {@value #HOT_RELOAD_INTERVAL_TICKS} client ticks (never while exporting)
+ * <p><b>Hot-reload.</b> Every {@code hotReloadIntervalTicks} client ticks (user setting, default {@value #HOT_RELOAD_INTERVAL_TICKS}; never while exporting or when disabled)
  * the sidecar and model files are polled with a {@link FileStampTracker}; changed sidecars are re-read
  * (unless they hold unsaved edits), changed models are reloaded and their textures released.
  *
@@ -144,6 +146,8 @@ public final class ClientSceneController implements RenderablePropSource {
     private boolean replayDirty;
     private final Set<String> dirtyScenes = new LinkedHashSet<>();
     private int ticksSincePoll;
+    /** Hot-reload polls run so far (diagnostics / tests of the user's hot-reload settings). */
+    private int hotReloadPolls;
     private long assetGeneration;
     private double lastEvaluatedTick = Double.NaN;
     private boolean evaluationStale = true;
@@ -179,6 +183,14 @@ public final class ClientSceneController implements RenderablePropSource {
         }
     }
 
+    /** User settings source for hot-reload on/off and interval (M10). */
+    private java.util.function.Supplier<GltfUserConfig> configSource = GltfClientConfig::get;
+
+    /** Overrides the settings source (tests); null restores the global {@link GltfClientConfig}. */
+    public void setConfigSource(java.util.function.Supplier<GltfUserConfig> source) {
+        configSource = source == null ? GltfClientConfig::get : source;
+    }
+
     public ClientSceneController(ReplayEnvironment env, AssetLifecycleListener assetListener) {
         this.env = Objects.requireNonNull(env, "env");
         this.assetListener = assetListener == null ? AssetLifecycleListener.NONE : assetListener;
@@ -195,9 +207,13 @@ public final class ClientSceneController implements RenderablePropSource {
             return;
         }
         syncScenes();
-        if (++ticksSincePoll >= HOT_RELOAD_INTERVAL_TICKS) {
+        GltfUserConfig cfg = configSource.get();
+        if (cfg == null) {
+            cfg = GltfUserConfig.DEFAULTS;
+        }
+        if (++ticksSincePoll >= cfg.hotReloadIntervalTicks()) {
             ticksSincePoll = 0;
-            if (!env.exporting()) {
+            if (cfg.hotReloadEnabled() && !env.exporting()) {
                 pollHotReload();
             }
         }
@@ -911,7 +927,13 @@ public final class ClientSceneController implements RenderablePropSource {
 
     // ------------------------------------------------------------------ hot reload
 
+    /** Number of hot-reload polls run so far (honours {@code hotReloadEnabled} / {@code hotReloadIntervalTicks}). */
+    public int hotReloadPolls() {
+        return hotReloadPolls;
+    }
+
     private void pollHotReload() {
+        hotReloadPolls++;
         List<Path> changed = tracker.poll();
         if (changed.isEmpty()) {
             return;

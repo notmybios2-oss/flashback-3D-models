@@ -1,11 +1,13 @@
 package com.flashbackgltf.client;
 
+import com.flashbackgltf.client.config.GltfClientConfig;
 import com.flashbackgltf.client.render.GltfPipelines;
 import com.flashbackgltf.client.render.GltfPropRenderer;
 import com.flashbackgltf.client.render.GltfTextureCache;
 import com.flashbackgltf.client.scene.ClientSceneController;
 import com.flashbackgltf.client.tick.FlashbackReplayEnvironment;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import org.slf4j.Logger;
@@ -19,6 +21,14 @@ public final class FlashbackGltfClient implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        try {
+            GltfClientConfig.init(FabricLoader.getInstance().getConfigDir().resolve(GltfClientConfig.FILE_NAME));
+            if (GltfClientConfig.lastSaveError() != null) {
+                LOGGER.warn("Could not write {}: {}", GltfClientConfig.FILE_NAME, GltfClientConfig.lastSaveError());
+            }
+        } catch (RuntimeException | LinkageError e) {
+            LOGGER.error("glTF settings could not be loaded; using defaults", e);
+        }
         try {
             GltfPipelines.bootstrap();
         } catch (RuntimeException | LinkageError e) {

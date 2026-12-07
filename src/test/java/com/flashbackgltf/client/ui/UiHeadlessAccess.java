@@ -59,6 +59,41 @@ public final class UiHeadlessAccess {
         ImGui.end();
     }
 
+    // ------------------------------------------------------------------ glTF Settings window (M10)
+
+    private GltfSettingsPanel settings;
+
+    private GltfSettingsPanel settings() {
+        if (settings == null) {
+            settings = new GltfSettingsPanel(ctl);
+        }
+        return settings;
+    }
+
+    /** Real "glTF Settings" window (opened), consuming capture presses from {@code keys}. */
+    public void renderSettingsPanel(EditorKeyRouter keys) {
+        settings().open().set(true);
+        settings().render(keys);
+    }
+
+    /** Clicks a keybind button (starts waiting for a key). */
+    public void beginKeyCapture(com.flashbackgltf.core.persistence.GltfUserConfig.ActionSlot slot) {
+        settings().capture().begin(slot);
+    }
+
+    public boolean settingsCapturing() {
+        return settings().isCapturingKey();
+    }
+
+    public String settingsStatus() {
+        return settings().capture().status();
+    }
+
+    /** Scope the "Add 3D Object" dialog starts with after {@link #openAddDialog()}. */
+    public com.flashbackgltf.core.persistence.PropScope addDialogScope() {
+        return panels.addScope();
+    }
+
     /** Every interpolation shape of the glTF timeline in one window; returns the shapes drawn. */
     public int drawAllKeyShapes() {
         int n = 0;

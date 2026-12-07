@@ -9,15 +9,15 @@ import java.util.Map;
 import java.util.TreeMap;
 
 /**
- * Shared PASS matrix of {@link FeaturePassMatrixTest} (contract 1, {@code F01..F30}) and
- * {@link FlashbackNonInterferenceTest} (contract 2, {@code N01..N12}). Both classes run in the same test
+ * Shared PASS matrix of {@link FeaturePassMatrixTest} (contract 1, {@code F01..F35}) and
+ * {@link FlashbackNonInterferenceTest} (contract 2, {@code N01..N13}). Both classes run in the same test
  * JVM; each {@code @AfterAll} rewrites {@code build/reports/feature-pass-matrix.txt} with everything
  * recorded so far, so the last writer holds both contracts.
  */
 final class PassMatrix {
 
-    static final int CONTRACT_1_SIZE = 30;
-    static final int CONTRACT_2_SIZE = 12;
+    static final int CONTRACT_1_SIZE = 35;
+    static final int CONTRACT_2_SIZE = 13;
 
     /** id -> {name, status, detail}. */
     private static final Map<String, String[]> RESULTS = new TreeMap<>();
@@ -79,8 +79,8 @@ final class PassMatrix {
                 .append(AssetTestSupport.hasTestModel(FeaturePassMatrixTest.SONY_ZIP) ? "present" : "absent (synthetic only)")
                 .append("\n\n");
         synchronized (RESULTS) {
-            long c1 = section(sb, "CONTRACT 1: ADD-ON FEATURES [F01..F30]", "F", CONTRACT_1_SIZE);
-            long c2 = section(sb, "CONTRACT 2: FLASHBACK NON-INTERFERENCE [N01..N12]", "N", CONTRACT_2_SIZE);
+            long c1 = section(sb, "CONTRACT 1: ADD-ON FEATURES [F01..F35]", "F", CONTRACT_1_SIZE);
+            long c2 = section(sb, "CONTRACT 2: FLASHBACK NON-INTERFERENCE [N01..N13]", "N", CONTRACT_2_SIZE);
             sb.append("SUMMARY: ").append(c1 + c2).append('/').append(CONTRACT_1_SIZE + CONTRACT_2_SIZE).append(" PASS")
                     .append(" (contract 1: ").append(c1).append('/').append(CONTRACT_1_SIZE)
                     .append(", contract 2: ").append(c2).append('/').append(CONTRACT_2_SIZE).append(")\n");

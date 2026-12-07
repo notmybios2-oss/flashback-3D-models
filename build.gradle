@@ -25,7 +25,7 @@ repositories {
     }
 }
 
-// Third-party mod jars (Flashback, Iris): compile/test only, never bundled.
+// Third-party mod jars (Flashback, Iris, ModMenu): compile/test only, never bundled.
 // Default: Modrinth Maven. Optional override: -Pprism_mods_dir=<folder> with the jars named in gradle.properties.
 def prismModsDirValue = project.hasProperty('prism_mods_dir') ? project.property('prism_mods_dir').toString().trim() : ''
 def useLocalModJars = !prismModsDirValue.isEmpty()
@@ -47,6 +47,12 @@ def modDeps = useLocalModJars
     ? [files(localModJars)]
     : ["maven.modrinth:flashback:${project.flashback_modrinth_version}",
        "maven.modrinth:iris:${project.iris_modrinth_version}"]
+// ModMenu (optional integration, `suggests` only): the local jar when the override folder holds it, else
+// Modrinth Maven, so existing -Pprism_mods_dir folders without ModMenu keep building.
+def localModMenuJar = useLocalModJars ? new File(file(prismModsDirValue), project.modmenu_jar) : null
+modDeps += (localModMenuJar != null && localModMenuJar.isFile())
+    ? [files(localModMenuJar)]
+    : ["maven.modrinth:modmenu:${project.modmenu_modrinth_version}"]
 
 dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"

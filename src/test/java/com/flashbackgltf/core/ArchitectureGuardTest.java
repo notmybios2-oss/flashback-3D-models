@@ -24,7 +24,7 @@ class ArchitectureGuardTest {
 
     static final List<String> FORBIDDEN_ROOTS = List.of(
             "net.minecraft.", "com.mojang.", "net.fabricmc.", "com.moulberry.", "imgui.",
-            "net.irisshaders.", "net.caffeinemc.", "org.lwjgl.",
+            "net.irisshaders.", "net.caffeinemc.", "org.lwjgl.", "com.terraformersmc.",
             "com.flashbackgltf.client.", "com.flashbackgltf.mixin.");
 
     static final List<String> ALLOWED_IMPORT_ROOTS = List.of(

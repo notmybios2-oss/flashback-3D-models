@@ -287,7 +287,7 @@ final class GltfTimelineUi {
                     for (String b : EditorUiController.boneNames(ctl.assetOf(p.id))) {
                         if (!shown.contains(b) && ImGui.selectable(b)) {
                             ctl.setBoneKeyframe(p.id, b, cursorTicks, ctl.boneEulerAt(p.id, b, cursorTicks),
-                                    InterpolationMode.LINEAR);
+                                    ctl.defaultInterpolation());
                         }
                     }
                 } finally {

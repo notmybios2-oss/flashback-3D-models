@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.flashbackgltf.client.config.GltfClientConfig;
 import com.flashbackgltf.client.scene.AssetLifecycleListener;
 import com.flashbackgltf.client.scene.ClientSceneController;
 import com.flashbackgltf.client.scene.ReplayEnvironment;
@@ -31,6 +32,9 @@ import com.flashbackgltf.client.ui.UiHeadlessAccess;
 import com.flashbackgltf.core.asset.AssetTestSupport;
 import com.flashbackgltf.core.math.Bounds3d;
 import com.flashbackgltf.core.math.Bounds3f;
+import com.flashbackgltf.core.persistence.GltfConfigIo;
+import com.flashbackgltf.core.persistence.GltfUserConfig;
+import com.flashbackgltf.core.persistence.GltfUserConfig.ActionSlot;
 import com.flashbackgltf.core.persistence.PropDefinition;
 import com.flashbackgltf.core.persistence.PropScope;
 import com.flashbackgltf.core.persistence.SceneTestSupport;
@@ -136,10 +140,16 @@ class FeaturePassMatrixTest {
                 Files.copy(in, models.resolve(SONY));
             }
         }
+        GltfClientConfig.setForTesting(GltfUserConfig.DEFAULTS);
         env = new FakeEnv(dir);
         scene = new ClientSceneController(env, AssetLifecycleListener.NONE);
         ui = new EditorUiController(() -> scene);
         open(UUID_A);
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void resetConfig() {
+        GltfClientConfig.setForTesting(GltfUserConfig.DEFAULTS);
     }
 
     void open(String uuid) {
@@ -423,7 +433,8 @@ class FeaturePassMatrixTest {
     // ------------------------------------------------------------------ F05 shortcuts
 
     static KeyContext ctx(boolean moving, boolean typing, boolean popup) {
-        return new KeyContext(new FrameInputSnapshot(true, typing, popup, true, false, true, true), moving, false, 'G');
+        return new KeyContext(new FrameInputSnapshot(true, typing, popup, true, false, true, true), moving, false,
+                GltfUserConfig.DEFAULTS);
     }
 
     /** Pure classification of a fresh press with nothing held (isMovementKey as given). */
@@ -433,7 +444,7 @@ class FeaturePassMatrixTest {
 
     @Test
     void f05QwertyAzertyShortcutRouting() throws Exception {
-        feature("F05", "QWERTY + AZERTY shortcuts (Ctrl+Z/Y/Shift+Z/C/V, T/R/Alt+S)", () -> {
+        feature("F05", "QWERTY + AZERTY shortcuts (Ctrl+Z/Y/Shift+Z/C/V, Alt+T/R/S/G)", () -> {
             KeyContext edit = ctx(false, false, false);
             // intercepted (shouldPassToMinecraft -> false) while editing; AZERTY Z = GLFW 87 = keyUp
             assertEquals(EditorShortcut.UNDO, cls(edit, 90, "z", false, false, true, false), "QWERTY Ctrl+Z");
@@ -442,10 +453,12 @@ class FeaturePassMatrixTest {
             assertEquals(EditorShortcut.REDO, cls(edit, 87, "z", true, true, true, false), "AZERTY Ctrl+Shift+Z");
             assertEquals(EditorShortcut.COPY, cls(edit, 67, "c", false, false, true, false), "Ctrl+C");
             assertEquals(EditorShortcut.PASTE, cls(edit, 86, "v", false, false, true, false), "Ctrl+V");
-            assertEquals(EditorShortcut.GIZMO_TRANSLATE, cls(edit, 84, "t", false, false, false, false));
-            assertEquals(EditorShortcut.GIZMO_ROTATE, cls(edit, 82, "r", false, false, false, false));
+            assertEquals(EditorShortcut.GIZMO_TRANSLATE, cls(edit, 84, "t", false, false, false, true), "Alt+T");
+            assertEquals(EditorShortcut.GIZMO_ROTATE, cls(edit, 82, "r", false, false, false, true), "Alt+R");
             assertEquals(EditorShortcut.GIZMO_SCALE, cls(edit, 83, "s", true, false, false, true), "Alt+S");
-            assertEquals(EditorShortcut.TOGGLE_INSPECTOR, cls(edit, 71, "g", false, true, true, false));
+            assertEquals(EditorShortcut.TOGGLE_INSPECTOR, cls(edit, 71, "g", false, false, false, true), "Alt+G");
+            assertNull(cls(edit, 71, "g", false, true, true, false), "Ctrl+Shift+G retired");
+            assertNull(cls(edit, 84, "t", false, false, false, false), "bare T is never a glTF key");
             // pass through while flying (mouse grabbed) or typing
             for (KeyContext c : List.of(ctx(true, false, false), ctx(false, true, false))) {
                 for (int[] k : new int[][] {{87, 'z'}, {83, 's'}, {65, 'q'}, {68, 'd'}, {84, 't'}, {82, 'r'}}) {
@@ -453,10 +466,10 @@ class FeaturePassMatrixTest {
                 }
                 assertNull(cls(c, 87, "z", true, false, true, false), "Ctrl+Z while flying / typing");
             }
-            assertNull(cls(ctx(false, false, true), 84, "t", false, false, false, false), "popup open");
+            assertNull(cls(ctx(false, false, true), 84, "t", false, false, false, true), "popup open");
             assertEquals(EditorShortcut.REDO, cls(ctx(false, false, true), 87, "z", true, true, true, false));
-            assertNull(cls(KeyContext.of(new FrameInputSnapshot(true, false, false, false, false, false, false), false, 'G'),
-                    84, "t", false, false, false, false), "T without a selection stays Minecraft's");
+            assertNull(cls(KeyContext.of(new FrameInputSnapshot(true, false, false, false, false, false, false), false),
+                    84, "t", false, false, false, true), "Alt+T without a selection stays Minecraft's");
             assertTrue(EditorKeyRouter.layoutRemapped(87, "z"));
             assertFalse(EditorKeyRouter.layoutRemapped(90, "z"));
             assertTrue(EditorKeyRouter.ctrlOrCmd(EditorKeyRouter.MOD_SUPER, true));
@@ -478,10 +491,10 @@ class FeaturePassMatrixTest {
                 @Override public void toggleInspector() { }
             };
             KeyContext live = KeyContext.of(new FrameInputSnapshot(true, false, false, ui.selectedId() != null, false, false,
-                    false), false, 'G');
+                    false), false);
             List<GizmoOp> seen = new ArrayList<>();
             for (String k : List.of("r", "s", "t")) {
-                boolean alt = k.equals("s"); // S is keyDown: Alt+S in the open viewport
+                boolean alt = true; // every glTF tool shortcut is Alt + key (M10)
                 router.onPress(live, k.toUpperCase().charAt(0), k, k.equals("s"), false, false, alt);
                 router.onKeyEvent(live, k.toUpperCase().charAt(0), k, EditorKeyRouter.RELEASE, k.equals("s"), false, false, alt);
                 router.drain(1, h);
@@ -520,7 +533,7 @@ class FeaturePassMatrixTest {
             assertEquals(EditorKeyRouter.MAX_QUEUE, router.queued());
             router.onKeyEvent(live, 87, "z", EditorKeyRouter.RELEASE, true, true, true, false);
             assertFalse(router.hasHeldMovementKey(), "every movement key released");
-            return "10 intercept routes, 13 pass-through routes, T/R/Alt+S drained, undo/redo exactly once per press";
+            return "11 intercept routes, 15 pass-through routes, Alt+R/S/T drained, undo/redo exactly once per press";
         });
     }
 
@@ -1114,6 +1127,238 @@ class FeaturePassMatrixTest {
                 note = "Add dialog (This Scene / All Scenes / World Preset radios) vtx=" + add.vertices();
             }
             return client.size() + " client classes, 0 'Shared Scene', " + worldPreset + " 'World Preset' strings; " + note;
+        });
+    }
+
+    // ------------------------------------------------------------------ F31..F35 settings, keybinds, ModMenu, icon (M10)
+
+    @Test
+    void f31SettingsWindowRendersAndRebindsLive() throws Exception {
+        feature("F31", "glTF Settings window: 4 sections, key capture rebind, live labels", () -> {
+            String version = requireImGui();
+            UiHeadlessAccess access = new UiHeadlessAccess(ui);
+            EditorKeyRouter keys = new EditorKeyRouter();
+            HeadlessImGuiBootstrap.FrameStats f = null;
+            for (int i = 0; i < 2; i++) {
+                f = HeadlessImGuiBootstrap.frame(() -> access.renderSettingsPanel(keys));
+            }
+            assertTrue(f.valid() && f.vertices() > 0, "settings window drew");
+            // rebind Rotate: a lone Alt is ignored, then AZERTY-aware K arrives from the GLFW-time router
+            access.beginKeyCapture(ActionSlot.ROTATE);
+            assertTrue(access.settingsCapturing());
+            keys.recordCapture(342, null);
+            HeadlessImGuiBootstrap.frame(() -> access.renderSettingsPanel(keys));
+            assertTrue(access.settingsCapturing(), "lone Alt ignored");
+            keys.recordCapture(75, "k");
+            HeadlessImGuiBootstrap.frame(() -> access.renderSettingsPanel(keys));
+            assertFalse(access.settingsCapturing());
+            assertEquals("K", GltfClientConfig.get().keyRotate());
+            assertEquals("Gizmo: Rotate (Alt+K)", EditorKeyRouter.gizmoOverlay(GizmoOp.ROTATE, GltfClientConfig.get()));
+            // conflict: Pivot <- T unbinds Translate
+            access.beginKeyCapture(ActionSlot.TOGGLE_PIVOT);
+            keys.recordCapture(84, "t");
+            HeadlessImGuiBootstrap.frame(() -> access.renderSettingsPanel(keys));
+            assertEquals("T", GltfClientConfig.get().keyTogglePivot());
+            assertEquals("", GltfClientConfig.get().keyTranslate());
+            assertTrue(access.settingsStatus().contains("Unbound conflicting shortcut: Translate Gizmo"), access.settingsStatus());
+            // Escape cancels without change
+            access.beginKeyCapture(ActionSlot.SCALE);
+            keys.recordCapture(256, null);
+            HeadlessImGuiBootstrap.frame(() -> access.renderSettingsPanel(keys));
+            assertEquals("S", GltfClientConfig.get().keyScale());
+            // workflow + snap edits reach the open session immediately
+            GltfUserConfig.Builder b = GltfClientConfig.get().toBuilder();
+            b.defaultWorldSpace = true;
+            b.defaultSnap = GltfUserConfig.DefaultSnap.BLOCK;
+            b.snapBlockStep = 2.0;
+            GltfClientConfig.update(b.build());
+            assertNotNull(ui.scene());
+            assertTrue(ui.worldMode(), "World space applied live");
+            assertEquals(EditorUiController.SnapMode.BLOCK, ui.snap());
+            assertEquals(2f, ui.gizmoSnapValues()[0]);
+            ui.setWorldMode(false); // a user toggle survives until the defaults change again
+            ui.scene();
+            assertFalse(ui.worldMode());
+            String id = ui.addProp(BOX, null, new Vector3d(0, 64, 0));
+            ui.select(id);
+            HeadlessImGuiBootstrap.FrameStats menus = HeadlessImGuiBootstrap.frame(access::renderPropMenuItems);
+            assertTrue(menus.valid() && menus.vertices() > 0, "PropMenus with live chords drew");
+            return version + ", settings vtx=" + f.vertices() + "; Rotate->Alt+K, Pivot->Alt+T (Translate unbound),"
+                    + " Esc cancels; World/Block 2.0 live";
+        });
+    }
+
+    @Test
+    void f32NoLegacyBareKeyLabelsLeft() throws Exception {
+        feature("F32", "UI strings: 0 'Alt+S / S' / 'Ctrl+Shift+G', Settings... entry present", () -> {
+            Map<String, List<String>> client = stringConstants(mainClassesRoot().resolve("com/flashbackgltf/client"));
+            List<String> offenders = new ArrayList<>();
+            int settings = 0;
+            for (var e : client.entrySet()) {
+                for (String str : e.getValue()) {
+                    if (str.contains("Alt+S / S") || str.contains("Ctrl+Shift+G") || str.contains("Ctrl+Shift+\u0001")
+                            || str.equals("Gizmo: Translate (T)") || str.equals("Gizmo: Rotate (R)")) {
+                        offenders.add(e.getKey() + ": " + str);
+                    }
+                    settings += str.equals("Settings...") || str.contains("glTF Settings") ? 1 : 0;
+                }
+            }
+            assertEquals(List.of(), offenders);
+            assertTrue(settings >= 2, "Settings... menu item + window title: " + settings);
+            for (ActionSlot s : ActionSlot.values()) {
+                assertTrue(GltfUserConfig.DEFAULTS.chord(s).startsWith("Alt+"), s.name());
+            }
+            return client.size() + " client classes: 0 legacy bare-key labels; " + settings + " Settings strings";
+        });
+    }
+
+    static com.google.gson.JsonObject ourModJson() throws IOException {
+        var urls = FeaturePassMatrixTest.class.getClassLoader().getResources("fabric.mod.json");
+        while (urls.hasMoreElements()) {
+            try (InputStream in = urls.nextElement().openStream()) {
+                com.google.gson.JsonObject o = com.google.gson.JsonParser.parseString(
+                        new String(in.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
+                if (o.has("id") && o.get("id").getAsString().equals("flashback_gltf")) {
+                    return o;
+                }
+            }
+        }
+        throw new AssertionError("flashback_gltf fabric.mod.json not on the classpath");
+    }
+
+    @Test
+    void f33OptionalModMenuEntrypoint() throws Exception {
+        feature("F33", "ModMenu: optional entrypoint + suggests, ModMenuApi implemented", () -> {
+            com.google.gson.JsonObject mod = ourModJson();
+            var mm = mod.getAsJsonObject("entrypoints").getAsJsonArray("modmenu");
+            assertEquals("com.flashbackgltf.client.compat.FlashbackGltfModMenuApi", mm.get(0).getAsString());
+            assertEquals("*", mod.getAsJsonObject("suggests").get("modmenu").getAsString());
+            assertFalse(mod.getAsJsonObject("depends").has("modmenu"), "never a hard dependency");
+            Class<?> api = Class.forName("com.flashbackgltf.client.compat.FlashbackGltfModMenuApi", false,
+                    FeaturePassMatrixTest.class.getClassLoader());
+            assertTrue(com.terraformersmc.modmenu.api.ModMenuApi.class.isAssignableFrom(api));
+            ClassModel cm = ClassFile.of().parse(Files.readAllBytes(mainClassesRoot()
+                    .resolve("com/flashbackgltf/client/compat/FlashbackGltfModMenuApi.class")));
+            assertTrue(cm.methods().stream().anyMatch(m -> m.methodName().stringValue().equals("getModConfigScreenFactory")));
+            return "entrypoint modmenu -> FlashbackGltfModMenuApi (ModMenuApi), suggests modmenu *, not in depends";
+        });
+    }
+
+    @Test
+    void f34SquareModIcon() throws Exception {
+        feature("F34", "Mod icon: assets/flashback_gltf/icon.png 256x256 PNG", () -> {
+            com.google.gson.JsonObject mod = ourModJson();
+            String path = mod.get("icon").getAsString();
+            assertEquals("assets/flashback_gltf/icon.png", path);
+            byte[] png;
+            try (InputStream in = EditorUiController.class.getClassLoader().getResourceAsStream(path)) {
+                assertNotNull(in, path + " on the classpath");
+                png = in.readAllBytes();
+            }
+            byte[] sig = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+            assertTrue(Arrays.equals(sig, Arrays.copyOf(png, 8)), "PNG signature");
+            java.awt.image.BufferedImage img = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(png));
+            assertNotNull(img, "decodes");
+            assertEquals(256, img.getWidth());
+            assertEquals(256, img.getHeight());
+            return png.length + " bytes, " + img.getWidth() + "x" + img.getHeight() + " (square: ModMenu FabricIconHandler OK)";
+        });
+    }
+
+    @Test
+    void f35EveryUserSettingRoundTripsAndApplies() throws Exception {
+        feature("F35", "All 21 user settings round-trip + apply (controller, router, hot-reload)", () -> {
+            GltfUserConfig.Builder b = GltfUserConfig.DEFAULTS.toBuilder();
+            b.keyTranslate = "1";
+            b.keyRotate = "2";
+            b.keyScale = "3";
+            b.keyToggleInspector = "I";
+            b.keyToggleSpace = "O";
+            b.keyTogglePivot = "";
+            b.defaultInterpolation = InterpolationMode.EASE_IN_OUT;
+            b.defaultAddScope = GltfUserConfig.DefaultAddScope.ALL_SCENES;
+            b.defaultPivot = GltfUserConfig.DefaultPivot.MODEL_ORIGIN;
+            b.defaultWorldSpace = true;
+            b.defaultAutoKey = false;
+            b.defaultCastShadow = false;
+            b.defaultSnap = GltfUserConfig.DefaultSnap.FINE;
+            b.snapFineStep = 0.125;
+            b.snapBlockStep = 4.0;
+            b.snapRotateDegrees = 30.0;
+            b.snapScaleStep = 0.25;
+            b.frontPlaceDistance = 7.5;
+            b.hotReloadEnabled = false;
+            b.hotReloadIntervalTicks = 20;
+            b.showSelectionBox = false;
+            GltfUserConfig custom = b.build();
+            var components = GltfUserConfig.class.getRecordComponents();
+            assertEquals(21, components.length);
+            for (var c : components) {
+                assertFalse(java.util.Objects.equals(c.getAccessor().invoke(custom), c.getAccessor().invoke(GltfUserConfig.DEFAULTS)),
+                        c.getName() + " differs from the default (round trip covers it)");
+            }
+            Path file = dir.resolve("config/" + GltfClientConfig.FILE_NAME);
+            GltfConfigIo.save(file, custom);
+            assertEquals(custom, GltfConfigIo.load(file));
+
+            // controller
+            EditorUiController c = new EditorUiController(() -> scene, () -> custom);
+            assertNotNull(c.scene());
+            assertEquals(PivotMode.MODEL_ORIGIN, c.pivotMode());
+            assertTrue(c.worldMode());
+            assertFalse(c.autoKey());
+            assertEquals(EditorUiController.SnapMode.SIXTEENTH, c.snap());
+            assertEquals(0.125f, c.snapTranslateStep());
+            assertEquals(4f, c.snapTranslateStep(EditorUiController.SnapMode.BLOCK));
+            c.setGizmoOp(GizmoOp.ROTATE);
+            assertEquals(30f, c.gizmoSnapValues()[0]);
+            c.setGizmoOp(GizmoOp.SCALE);
+            assertEquals(0.25f, c.gizmoSnapValues()[0]);
+            assertFalse(c.showSelectionBox());
+            assertEquals(PropScope.ALL_SCENES, c.defaultAddScope());
+            UiHeadlessAccess access = new UiHeadlessAccess(c);
+            access.openAddDialog();
+            assertEquals(PropScope.ALL_SCENES, access.addDialogScope(), "Add dialog starts in All Scenes");
+            String id = c.addProp(BOX, null, new Vector3d(0, 64, 0));
+            assertFalse(scene.findProp(id).prop().castShadow);
+            assertTrue(c.setTransformKeyframe(id, 0, null));
+            assertEquals(InterpolationMode.EASE_IN_OUT, scene.findProp(id).prop().transformKeyframes.get(0).interpolation());
+            // front distance: same pivot, 3.0 vs 7.5 blocks -> 4.5 blocks apart along the view
+            CameraPose cam = CameraPose.of(new Vector3d(0, 70, 0), new Quaternionf());
+            GltfUserConfig.Builder near = custom.toBuilder();
+            near.frontPlaceDistance = 3.0;
+            GltfUserConfig nearCfg = near.build();
+            EditorUiController c3 = new EditorUiController(() -> scene, () -> nearCfg);
+            String other = c3.addProp(BOX, null, new Vector3d(0, 64, 0));
+            assertTrue(c.placeInFrontOfCamera(id, cam, 0));
+            assertTrue(c3.placeInFrontOfCamera(other, cam, 0));
+            assertEquals(4.5, scene.findProp(id).prop().position.distance(scene.findProp(other).prop().position), 1e-6);
+            // router
+            KeyContext kc = KeyContext.of(new FrameInputSnapshot(true, false, false, true, false, false, false), false, custom);
+            assertEquals(EditorShortcut.GIZMO_TRANSLATE, EditorKeyRouter.classify(kc, 49, "&", false, false, false, false, true));
+            assertEquals(EditorShortcut.GIZMO_ROTATE, EditorKeyRouter.classify(kc, 50, "2", false, false, false, false, true));
+            assertEquals(EditorShortcut.GIZMO_SCALE, EditorKeyRouter.classify(kc, 51, "3", false, false, false, false, true));
+            assertEquals(EditorShortcut.TOGGLE_INSPECTOR, EditorKeyRouter.classify(kc, 73, "i", false, false, false, false, true));
+            assertEquals(EditorShortcut.TOGGLE_SPACE, EditorKeyRouter.classify(kc, 79, "o", false, false, false, false, true));
+            assertNull(EditorKeyRouter.classify(kc, 80, "p", false, false, false, false, true), "Pivot unbound");
+            // hot-reload: disabled -> 0 polls; enabled every 20 ticks -> 5 polls in 100 ticks
+            scene.setConfigSource(() -> custom);
+            int before = scene.hotReloadPolls();
+            for (int i = 0; i < 100; i++) {
+                scene.clientTick();
+            }
+            assertEquals(before, scene.hotReloadPolls(), "hot-reload disabled");
+            GltfUserConfig.Builder on = custom.toBuilder();
+            on.hotReloadEnabled = true;
+            GltfUserConfig onCfg = on.build();
+            scene.setConfigSource(() -> onCfg);
+            for (int i = 0; i < 100; i++) {
+                scene.clientTick();
+            }
+            assertEquals(before + 5, scene.hotReloadPolls(), "every 20 ticks");
+            scene.setConfigSource(null);
+            return "21/21 fields round-trip; pivot/space/autokey/snap/steps/scope/shadow/interp/front 7.5/box applied;"
+                    + " Alt+1/2/3/I/O routed, P unbound; hot-reload off -> 0, 20 ticks -> 5 polls / 100";
         });
     }
 }

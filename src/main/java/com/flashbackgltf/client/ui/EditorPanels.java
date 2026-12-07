@@ -65,6 +65,11 @@ final class EditorPanels {
     private final ImString modelFilter = new ImString(128);
     /** Target scope of the Add 3D Object dialog (default: This Scene). */
     private PropScope addScope = PropScope.THIS_SCENE;
+
+    /** Initial scope of the next "Add 3D Object" dialog (tests / diagnostics). */
+    PropScope addScope() {
+        return addScope;
+    }
     private final ImString sceneName = new ImString("world", 64);
     private boolean placeAtCameraFront;
 
@@ -101,6 +106,7 @@ final class EditorPanels {
 
     void openAddDialog() {
         openAddRequested = true;
+        addScope = ctl.defaultAddScope(); // M10: Settings > Default add scope (World Preset stays explicit)
         refreshLists();
     }
 
@@ -479,7 +485,8 @@ final class EditorPanels {
             if (ImGui.button("In Front")) {
                 ctl.placeInFrontOfCamera(id, cam, tick);
             }
-            hoverTip("Place " + CameraAlignment.FRONT_DISTANCE + " blocks in front of the camera, facing it");
+            hoverTip("Place " + GizmoMath.formatStep((float) ctl.frontPlaceDistance())
+                    + " blocks in front of the camera, facing it");
             ImGui.sameLine();
             if (ImGui.button("Focus Camera")) {
                 menus.focusCamera(id, cam, tick);
@@ -555,12 +562,16 @@ final class EditorPanels {
                 + "pivot there (off-origin models turn in place). Model Origin: the glTF root origin.");
         ImInt snap = new ImInt(ctl.snap().ordinal());
         ImGui.setNextItemWidth(120);
-        if (ImGui.combo("Snap", snap, SNAPS)) {
+        String[] snaps = {SNAPS[0], GizmoMath.formatStep(ctl.snapFineStep()) + " block",
+                GizmoMath.formatStep(ctl.snapTranslateStep(EditorUiController.SnapMode.BLOCK)) + " block"};
+        if (ImGui.combo("Snap", snap, snaps)) {
             ctl.setSnap(EditorUiController.SnapMode.values()[snap.get()]);
         }
         ImGui.sameLine();
         ImGui.textDisabled(ctl.snap() == EditorUiController.SnapMode.OFF ? "(free)"
-                : "(move " + ctl.snap().step + ", rotate 15 deg, scale 1/16)");
+                : "(move " + GizmoMath.formatStep(ctl.snapTranslateStep()) + ", rotate "
+                        + GizmoMath.formatStep(ctl.snapRotateDegrees()) + " deg, scale "
+                        + GizmoMath.formatStep(ctl.snapScaleStep()) + ")");
         if (ImGui.checkbox("Auto-Key", ctl.autoKey())) {
             ctl.setAutoKey(!ctl.autoKey());
         }
@@ -623,8 +634,8 @@ final class EditorPanels {
         if (changed) {
             ctl.applyTransform(id, pos, rot, scale, tick);
         }
-        if (ImGui.button("Snap position to 1/16")) {
-            ctl.snapPosition(id, tick, GizmoMath.SNAP_SIXTEENTH);
+        if (ImGui.button("Snap position to " + GizmoMath.formatStep(ctl.snapFineStep()))) {
+            ctl.snapPosition(id, tick, ctl.snapFineStep());
         }
         ImGui.sameLine();
         if (ImGui.button("Reset rotation")) {

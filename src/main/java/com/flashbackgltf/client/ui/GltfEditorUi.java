@@ -2,8 +2,10 @@ package com.flashbackgltf.client.ui;
 
 import com.flashbackgltf.client.FlashbackGltfClient;
 import com.flashbackgltf.client.FlashbackGltfRuntime;
+import com.flashbackgltf.client.config.GltfClientConfig;
 import com.flashbackgltf.client.scene.ClientSceneController;
 import com.flashbackgltf.client.ui.FlashbackUndoTracker.Side;
+import com.flashbackgltf.core.persistence.GltfUserConfig.ActionSlot;
 import com.flashbackgltf.core.persistence.SceneBucket;
 import com.flashbackgltf.core.persistence.TrashedSceneBucket;
 import com.moulberry.flashback.editor.ui.ReplayUI;
@@ -31,14 +33,13 @@ import org.lwjgl.glfw.GLFW;
  */
 public final class GltfEditorUi {
 
-    /** Inspector toggle hotkey letter (Ctrl/Cmd + Shift + letter); {@code -Dflashback_gltf.inspectorKey=G}. */
-    static final char HOTKEY_LETTER = hotkeyLetter(System.getProperty("flashback_gltf.inspectorKey", "G"));
-
     private static final EditorUiController CONTROLLER = new EditorUiController(GltfEditorUi::liveController);
     private static final EditorPanels PANELS = new EditorPanels(CONTROLLER);
     private static final GizmoOverlay GIZMO = new GizmoOverlay(CONTROLLER);
     private static final GltfTimelineUi TIMELINE = new GltfTimelineUi(CONTROLLER, PANELS);
     private static final TimelineLayout LAYOUT = new TimelineLayout();
+    /** "glTF Settings" window (M10). */
+    private static final GltfSettingsPanel SETTINGS = new GltfSettingsPanel(CONTROLLER);
 
     /** {@code ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel} (Flashback's popup gate). */
     static final int ANY_POPUP = 3072;
@@ -68,11 +69,6 @@ public final class GltfEditorUi {
 
     /** Flashback's {@code EditorScene} undo / redo with its own overlay + dirty marking. */
     private record NativeHistory(Runnable undo, Runnable redo) {
-    }
-
-    static char hotkeyLetter(String s) {
-        char c = s == null || s.isEmpty() ? 'G' : Character.toUpperCase(s.charAt(0));
-        return c >= 'A' && c <= 'Z' ? c : 'G';
     }
 
     private static ClientSceneController liveController() {
@@ -149,7 +145,9 @@ public final class GltfEditorUi {
                         PANELS.openAddDialog();
                     }
                     // The ImBoolean overload toggles the window flag itself.
-                    ImGui.menuItem("3D Object Properties", "Ctrl+Shift+" + HOTKEY_LETTER, PANELS.inspectorOpen());
+                    ImGui.menuItem("3D Object Properties", GltfClientConfig.get().chord(ActionSlot.TOGGLE_INSPECTOR),
+                            PANELS.inspectorOpen());
+                    ImGui.menuItem("Settings...", "", SETTINGS.open());
                     if (ImGui.menuItem("Reload glTF Models")) {
                         CONTROLLER.reloadModels();
                     }
@@ -286,6 +284,7 @@ public final class GltfEditorUi {
             announceLoadErrors();
             announceSceneNotices();
             PANELS.render(GIZMO);
+            SETTINGS.render(KEYS);
             CONTROLLER.endFieldEditIfIdle(ImGui.isAnyItemActive());
             captureFrameSnapshot();
         } catch (RuntimeException | LinkageError e) {
@@ -300,7 +299,8 @@ public final class GltfEditorUi {
         boolean popup = ReplayUI.hasAnyPopupOpen || ImGui.isPopupOpen("", ANY_POPUP);
         boolean capture = GIZMO.mouseCaptured() || PANELS.propertiesFocusedOrHovered() || TIMELINE.rowsHovered();
         frameSnapshot = new FrameInputSnapshot(mc != null && mc.screen == null, ImGui.getIO().getWantTextInput(), popup,
-                CONTROLLER.selectedId() != null, capture, CONTROLLER.hasSelectedKeys(), CONTROLLER.isKeyClipboardActive());
+                CONTROLLER.selectedId() != null, capture, CONTROLLER.hasSelectedKeys(), CONTROLLER.isKeyClipboardActive(),
+                SETTINGS.isCapturingKey());
     }
 
     /** Editor inactive: every GLFW key passes through, queued / held keys are forgotten. */
@@ -328,23 +328,18 @@ public final class GltfEditorUi {
     }
 
     private static void handleHotkeys() {
-        // GLFW-level shortcuts (T / R / S, AZERTY Ctrl+Z, ...) that no timeline hook drained this frame
+        // GLFW-level shortcuts (Alt + key tools, AZERTY Ctrl+Z, ...) that no timeline hook drained this frame
         drainKeyQueue();
         ImGuiIO io = ImGui.getIO();
-        if (io.getWantTextInput()) {
+        if (io.getWantTextInput() || SETTINGS.isCapturingKey()) {
             return;
         }
-        boolean shift = ImGui.isKeyDown(ImGuiKey.LeftShift) || ImGui.isKeyDown(ImGuiKey.RightShift);
-        boolean ctrl = ReplayUI.isCtrlOrCmdDown();
-        if (shift && ctrl && ImGui.isKeyPressed(ImGuiKey.A + (HOTKEY_LETTER - 'A'))) {
-            PANELS.inspectorOpen().set(!PANELS.inspectorOpen().get());
-        }
-        // B2: never treat WASD / T / R / S as editor shortcuts while Flashback flies the camera
+        // B2: never treat WASD as editor shortcuts while Flashback flies the camera
         boolean moving = ReplayUI.isMovingCamera();
         if (moving || ImGui.isPopupOpen("", ANY_POPUP)) {
             return;
         }
-        // T / R / S now arrive through MixinCustomImGuiImplGlfw + EditorKeyRouter (any window, any layout).
+        // Alt + key tools arrive through MixinCustomImGuiImplGlfw + EditorKeyRouter (any window, any layout).
         // Undo / redo fallback when TimelineWindow did not route the key press this frame.
         int frame = ImGui.getFrameCount();
         if (KEYS.historyHandled(frame) || CONTROLLER.isDragging() || CONTROLLER.isKeyDragging()) {
@@ -384,7 +379,7 @@ public final class GltfEditorUi {
     }
 
     private static EditorKeyRouter.KeyContext keyContext() {
-        return new EditorKeyRouter.KeyContext(frameSnapshot, movingCamera(), livePopupOpen(), HOTKEY_LETTER);
+        return new EditorKeyRouter.KeyContext(frameSnapshot, movingCamera(), livePopupOpen(), GltfClientConfig.get());
     }
 
     /**
@@ -398,6 +393,11 @@ public final class GltfEditorUi {
             return false;
         }
         try {
+            FrameInputSnapshot snap = frameSnapshot;
+            if (snap.editorActive() && snap.keyCapture()) {
+                // the settings window waits for a key: it goes to ImGui, never to Minecraft (chat, Iris reload)
+                return !EditorKeyRouter.isModifierKey(key);
+            }
             return KEYS.interceptDecision(keyContext(), key, keyName, isMovementKey, shift, ctrl, alt) != null;
         } catch (RuntimeException | LinkageError e) {
             return false;
@@ -414,6 +414,10 @@ public final class GltfEditorUi {
             return;
         }
         try {
+            FrameInputSnapshot snap = frameSnapshot;
+            if (snap.editorActive() && snap.keyCapture() && action == EditorKeyRouter.PRESS) {
+                KEYS.recordCapture(key, keyName);
+            }
             KEYS.onKeyEvent(keyContext(), key, keyName, action, isMovementKey, shift, ctrl, alt);
         } catch (RuntimeException | LinkageError e) {
             // never break Flashback's key callback; the key passes through
@@ -512,12 +516,33 @@ public final class GltfEditorUi {
                 return;
             }
             CONTROLLER.setGizmoOp(op);
-            ReplayUI.setInfoOverlayShort(EditorKeyRouter.gizmoOverlay(op));
+            ReplayUI.setInfoOverlayShort(EditorKeyRouter.gizmoOverlay(op, GltfClientConfig.get()));
         }
 
         @Override
         public void toggleInspector() {
             PANELS.inspectorOpen().set(!PANELS.inspectorOpen().get());
+        }
+
+        @Override
+        public void toggleSpace() {
+            if (CONTROLLER.selectedId() == null) {
+                return;
+            }
+            CONTROLLER.setWorldMode(!CONTROLLER.worldMode());
+            ReplayUI.setInfoOverlayShort("Gizmo Space: " + (CONTROLLER.worldMode() ? "World" : "Local") + " ("
+                    + GltfClientConfig.get().chord(ActionSlot.TOGGLE_SPACE) + ")");
+        }
+
+        @Override
+        public void togglePivot() {
+            if (CONTROLLER.selectedId() == null) {
+                return;
+            }
+            CONTROLLER.setPivotMode(CONTROLLER.pivotMode() == EditorUiController.PivotMode.BOUNDS_CENTER
+                    ? EditorUiController.PivotMode.MODEL_ORIGIN : EditorUiController.PivotMode.BOUNDS_CENTER);
+            ReplayUI.setInfoOverlayShort("Pivot: " + CONTROLLER.pivotMode().label + " ("
+                    + GltfClientConfig.get().chord(ActionSlot.TOGGLE_PIVOT) + ")");
         }
     };
 

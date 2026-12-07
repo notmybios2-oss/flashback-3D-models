@@ -230,12 +230,27 @@ public final class GizmoMath {
 
     /** ImGuizmo snap array for an operation: translate = step, rotate = 15 deg, scale = 1/16. */
     public static float[] snapValues(EditorUiController.GizmoOp op, float translateStep) {
+        return snapValues(op, translateStep, SNAP_ROTATE_DEGREES, SNAP_SCALE);
+    }
+
+    /** ImGuizmo snap array for an operation with explicit (user-configured) steps. */
+    public static float[] snapValues(EditorUiController.GizmoOp op, float translateStep, float rotateDegrees,
+            float scaleStep) {
         float v = switch (op) {
             case TRANSLATE -> translateStep;
-            case ROTATE -> SNAP_ROTATE_DEGREES;
-            case SCALE -> SNAP_SCALE;
+            case ROTATE -> rotateDegrees;
+            case SCALE -> scaleStep;
         };
         return new float[] {v, v, v};
+    }
+
+    /** Compact step label: {@code 1/16} for 0.0625, else a plain number without trailing zeros. */
+    public static String formatStep(float step) {
+        if (step == 0.0625f) {
+            return "1/16";
+        }
+        java.math.BigDecimal d = new java.math.BigDecimal(Float.toString(step)).stripTrailingZeros();
+        return d.scale() < 0 ? d.setScale(0).toPlainString() : d.toPlainString();
     }
 
     // ------------------------------------------------------------------ Euler

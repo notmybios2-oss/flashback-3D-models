@@ -1,5 +1,6 @@
 package com.flashbackgltf.client.ui;
 
+import com.flashbackgltf.client.config.GltfClientConfig;
 import com.flashbackgltf.client.scene.ClientSceneController;
 import com.flashbackgltf.client.scene.ClientSceneController.PropLocation;
 import com.flashbackgltf.client.ui.EditHistory.PropChange;
@@ -15,6 +16,7 @@ import com.flashbackgltf.core.asset.GltfSkin;
 import com.flashbackgltf.core.math.Bounds3d;
 import com.flashbackgltf.core.math.Bounds3f;
 import com.flashbackgltf.core.persistence.GltfJson;
+import com.flashbackgltf.core.persistence.GltfUserConfig;
 import com.flashbackgltf.core.persistence.PropDefinition;
 import com.flashbackgltf.core.persistence.PropScope;
 import com.flashbackgltf.core.persistence.ReplayGltfState;
@@ -80,6 +82,10 @@ public final class EditorUiController {
         }
     }
 
+    /**
+     * Translation snap. {@link #step} is the built-in default only: live snapping reads the configured
+     * {@link EditorUiController#snapTranslateStep(SnapMode)} ({@code snapFineStep} / {@code snapBlockStep}, M10).
+     */
     public enum SnapMode {
         OFF(0f), SIXTEENTH(GizmoMath.SNAP_SIXTEENTH), BLOCK(GizmoMath.SNAP_BLOCK);
 
@@ -156,6 +162,10 @@ public final class EditorUiController {
     public static final double TICK_EPSILON = 1e-6;
 
     private final Supplier<ClientSceneController> controller;
+    /** Global user settings (M10): read live, session defaults re-applied when they change. */
+    private final Supplier<GltfUserConfig> config;
+    /** Config whose session defaults (pivot, space, Auto-Key, snap) were last applied. */
+    private GltfUserConfig appliedSessionConfig;
 
     private String replayUuid;
     private String selectedId;
@@ -217,7 +227,102 @@ public final class EditorUiController {
     private boolean keyClipboardActive;
 
     public EditorUiController(Supplier<ClientSceneController> controller) {
+        this(controller, GltfClientConfig::get);
+    }
+
+    /** With an explicit settings source (tests). */
+    public EditorUiController(Supplier<ClientSceneController> controller, Supplier<GltfUserConfig> config) {
         this.controller = Objects.requireNonNull(controller, "controller");
+        this.config = Objects.requireNonNull(config, "config");
+        applyConfigDefaults(config());
+    }
+
+    // ------------------------------------------------------------------ user settings (M10)
+
+    /** The current user settings snapshot (never null). */
+    public GltfUserConfig config() {
+        GltfUserConfig c = config.get();
+        return c == null ? GltfUserConfig.DEFAULTS : c;
+    }
+
+    /** Seeds the session toggles (pivot, World / Local, Auto-Key, snap) from {@code cfg}. */
+    public void applyConfigDefaults(GltfUserConfig cfg) {
+        GltfUserConfig c = cfg == null ? GltfUserConfig.DEFAULTS : cfg;
+        pivotMode = c.defaultPivot() == GltfUserConfig.DefaultPivot.MODEL_ORIGIN ? PivotMode.MODEL_ORIGIN
+                : PivotMode.BOUNDS_CENTER;
+        worldMode = c.defaultWorldSpace();
+        autoKey = c.defaultAutoKey();
+        snap = switch (c.defaultSnap()) {
+            case FINE -> SnapMode.SIXTEENTH;
+            case BLOCK -> SnapMode.BLOCK;
+            default -> SnapMode.OFF;
+        };
+        appliedSessionConfig = c;
+    }
+
+    /** Re-applies the session defaults when the settings changed them since the last application. */
+    private void syncConfigDefaults() {
+        GltfUserConfig c = config();
+        if (c != appliedSessionConfig && c.sessionDefaultsDiffer(appliedSessionConfig)) {
+            applyConfigDefaults(c);
+        } else {
+            appliedSessionConfig = c;
+        }
+    }
+
+    /** Configured translation step of a snap mode (0 for OFF). */
+    public float snapTranslateStep(SnapMode mode) {
+        GltfUserConfig c = config();
+        return switch (mode) {
+            case OFF -> 0f;
+            case SIXTEENTH -> (float) c.snapFineStep();
+            case BLOCK -> (float) c.snapBlockStep();
+        };
+    }
+
+    /** Configured translation step of the active snap mode (0 when snapping is off). */
+    public float snapTranslateStep() {
+        return snapTranslateStep(snap);
+    }
+
+    public float snapFineStep() {
+        return (float) config().snapFineStep();
+    }
+
+    public float snapRotateDegrees() {
+        return (float) config().snapRotateDegrees();
+    }
+
+    public float snapScaleStep() {
+        return (float) config().snapScaleStep();
+    }
+
+    /** ImGuizmo snap values of the current gizmo operation from the configured steps. */
+    public float[] gizmoSnapValues() {
+        return GizmoMath.snapValues(gizmoOp, snapTranslateStep(), snapRotateDegrees(), snapScaleStep());
+    }
+
+    public double frontPlaceDistance() {
+        return config().frontPlaceDistance();
+    }
+
+    /** Interpolation of a brand-new keyframe when no existing key supplies one (never for existing keys). */
+    public InterpolationMode defaultInterpolation() {
+        return config().defaultInterpolation();
+    }
+
+    public boolean defaultCastShadow() {
+        return config().defaultCastShadow();
+    }
+
+    public boolean showSelectionBox() {
+        return config().showSelectionBox();
+    }
+
+    /** Initial scope of the "Add 3D Object" dialog. */
+    public PropScope defaultAddScope() {
+        return config().defaultAddScope() == GltfUserConfig.DefaultAddScope.ALL_SCENES ? PropScope.ALL_SCENES
+                : PropScope.THIS_SCENE;
     }
 
     /** The live controller with an open replay, or null. Resets editor state when the replay changed. */
@@ -234,6 +339,11 @@ public final class EditorUiController {
         if (!Objects.equals(uuid, replayUuid)) {
             replayUuid = uuid;
             resetTransientState();
+            if (uuid != null) {
+                applyConfigDefaults(config()); // replay opened: session toggles start from the user's defaults
+            }
+        } else {
+            syncConfigDefaults();
         }
         return uuid == null ? null : c;
     }
@@ -874,6 +984,7 @@ public final class EditorUiController {
         p.assetPath = modelPath;
         p.name = name == null || name.isBlank() ? defaultName(modelPath) : name.trim();
         p.position = new Vector3d(position);
+        p.castShadow = defaultCastShadow();
         return transact(label, List.of(), () -> {
             String id = c.addProp(scope, preset, p);
             trackAbsent(id);
@@ -1064,12 +1175,13 @@ public final class EditorUiController {
             return false;
         }
         boolean key = autoKey;
+        InterpolationMode newKeyMode = defaultInterpolation();
         return edit(id, p -> {
             p.position = new Vector3d(pos);
             p.rotation = new Quaternionf(rot).normalize();
             p.scale = GizmoMath.clampScale(new Vector3f(scale)); // B6: never collapse to zero scale
             if (key && !p.transformKeyframes.isEmpty()) {
-                upsertTransformKey(p, cursorTick, null);
+                upsertTransformKey(p, cursorTick, null, newKeyMode);
             }
         });
     }
@@ -1256,12 +1368,15 @@ public final class EditorUiController {
         return indexAt(p.transformKeyframes, k -> ((TransformKeyframe) k).tick(), tick);
     }
 
-    /** Key from the prop's base transform; keeps the old interpolation when {@code mode} is null. */
-    private static void upsertTransformKey(PropDefinition p, double tick, InterpolationMode mode) {
+    /**
+     * Key from the prop's base transform; keeps the old interpolation when {@code mode} is null (an existing
+     * key without a mode stays LINEAR, like the evaluator); a brand-new key gets {@code newKeyMode}.
+     */
+    private static void upsertTransformKey(PropDefinition p, double tick, InterpolationMode mode,
+            InterpolationMode newKeyMode) {
         int i = transformIndex(p, tick);
         InterpolationMode m = mode != null ? mode
-                : i >= 0 && p.transformKeyframes.get(i).interpolation() != null
-                        ? p.transformKeyframes.get(i).interpolation() : InterpolationMode.LINEAR;
+                : i >= 0 ? orLinear(p.transformKeyframes.get(i).interpolation()) : orLinear(newKeyMode);
         TransformKeyframe k = new TransformKeyframe(tick, new Vector3d(p.position), new Quaternionf(p.rotation),
                 new Vector3f(p.scale), m);
         if (i >= 0) {
@@ -1281,11 +1396,12 @@ public final class EditorUiController {
         Quaternionf rot = new Quaternionf();
         Vector3f scale = new Vector3f();
         currentTransform(id, tick, pos, rot, scale);
+        InterpolationMode newKeyMode = defaultInterpolation();
         return transact("Set Transform Keyframe", List.of(id), () -> edit(id, p -> {
             p.position = pos;
             p.rotation = rot;
             p.scale = scale;
-            upsertTransformKey(p, tick, mode == null ? InterpolationMode.LINEAR : mode);
+            upsertTransformKey(p, tick, mode == null ? newKeyMode : mode, newKeyMode);
         }));
     }
 
@@ -1336,18 +1452,23 @@ public final class EditorUiController {
         if (requireScene().findProp(id) == null) {
             return false;
         }
+        InterpolationMode newKeyMode = defaultInterpolation();
         return transact("Set Bone Keyframe", List.of(id), () -> edit(id, p -> upsertBoneKey(p, nodeName, tick,
-                new Vector3f(eulerDegrees), mode)));
+                new Vector3f(eulerDegrees), mode, newKeyMode)));
     }
 
-    private static void upsertBoneKey(PropDefinition p, String nodeName, int tick, Vector3f value, InterpolationMode mode) {
+    private static InterpolationMode orLinear(InterpolationMode m) {
+        return m == null ? InterpolationMode.LINEAR : m;
+    }
+
+    private static void upsertBoneKey(PropDefinition p, String nodeName, int tick, Vector3f value, InterpolationMode mode,
+            InterpolationMode newKeyMode) {
         KeyframeTrack<Vector3f> track = p.nodeRotationTracks.get(nodeName);
         List<Keyframe<Vector3f>> keys = track == null || track.keyframes() == null ? new ArrayList<>()
                 : new ArrayList<>(track.keyframes());
         int i = indexAt(keys, o -> ((Keyframe<?>) o).tick(), tick);
         InterpolationMode m = mode != null ? mode
-                : i >= 0 && keys.get(i).interpolation() != null ? keys.get(i).interpolation()
-                        : InterpolationMode.LINEAR;
+                : i >= 0 ? orLinear(keys.get(i).interpolation()) : orLinear(newKeyMode);
         Keyframe<Vector3f> k = new Keyframe<>(tick, new Vector3f(value), m);
         if (i >= 0) {
             keys.set(i, k);
@@ -1595,10 +1716,10 @@ public final class EditorUiController {
                 p -> CameraAlignment.lookWithCamera(cam));
     }
 
-    /** "Place in Front of Camera": {@link CameraAlignment#FRONT_DISTANCE} blocks ahead, facing the camera. */
+    /** "Place in Front of Camera": {@link #frontPlaceDistance()} blocks ahead (default 3), facing the camera. */
     public boolean placeInFrontOfCamera(String id, CameraPose cam, int tick) {
         return alignTransform("Place in Front of Camera", id, tick,
-                p -> CameraAlignment.inFront(cam, CameraAlignment.FRONT_DISTANCE), p -> CameraAlignment.faceCamera(cam));
+                p -> CameraAlignment.inFront(cam, frontPlaceDistance()), p -> CameraAlignment.faceCamera(cam));
     }
 
     /** "Face Camera (Full 3D)": keeps the position, rotation = view orientation. */
@@ -1782,17 +1903,16 @@ public final class EditorUiController {
             return false;
         }
         return switch (row.kind()) {
-            case PROP, TRANSFORM -> setTransformKeyframe(id, tick, keepInterpolation(p, tick));
+            case PROP, TRANSFORM -> setTransformKeyframe(id, tick, keepInterpolation(p, tick, defaultInterpolation()));
             case VISIBILITY -> setVisibilityKeyframe(id, tick, visibilityAt(id, tick));
             case BONE -> setBoneKeyframe(id, row.bone(), tick, boneEulerAt(id, row.bone(), tick), null);
             case ADD_BONE -> false;
         };
     }
 
-    private static InterpolationMode keepInterpolation(PropDefinition p, int tick) {
+    private static InterpolationMode keepInterpolation(PropDefinition p, int tick, InterpolationMode newKeyMode) {
         int i = transformIndex(p, tick);
-        InterpolationMode m = i >= 0 ? p.transformKeyframes.get(i).interpolation() : null;
-        return m == null ? InterpolationMode.LINEAR : m;
+        return i >= 0 ? orLinear(p.transformKeyframes.get(i).interpolation()) : orLinear(newKeyMode);
     }
 
     // ------------------------------------------------------------------ keyframe selection
@@ -2219,7 +2339,8 @@ public final class EditorUiController {
                     p.visibilityKeyframes.add(nk);
                 }
             }
-            case BONE -> upsertBoneKey(p, k.bone(), t, (Vector3f) k.value(), k.interpolation());
+            case BONE -> upsertBoneKey(p, k.bone(), t, (Vector3f) k.value(), orLinear(k.interpolation()),
+                    InterpolationMode.LINEAR);
             default -> {
             }
         }

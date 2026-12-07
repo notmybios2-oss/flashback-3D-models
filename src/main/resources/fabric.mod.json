@@ -6,6 +6,7 @@
   "description": "Flashback-glTF (Add 3D models in a Flashback AFTER recording) — Import, place, animate and render glTF, GLB and ZIP 3D models inside recorded Minecraft replays with timeline keyframes, 3D gizmos, skeletal animations and Iris shader shadows.",
   "authors": ["notmybios2-oss"],
   "license": "MIT",
+  "icon": "assets/flashback_gltf/icon.png",
   "contact": {
     "homepage": "https://github.com/notmybios2-oss/flashback-3D-models",
     "sources": "https://github.com/notmybios2-oss/flashback-3D-models",
@@ -15,6 +16,9 @@
   "entrypoints": {
     "client": [
       "com.flashbackgltf.client.FlashbackGltfClient"
+    ],
+    "modmenu": [
+      "com.flashbackgltf.client.compat.FlashbackGltfModMenuApi"
     ]
   },
   "mixins": [
@@ -28,6 +32,7 @@
     "flashback": ">=0.43.3"
   },
   "suggests": {
-    "iris": "*"
+    "iris": "*",
+    "modmenu": "*"
   }
 }

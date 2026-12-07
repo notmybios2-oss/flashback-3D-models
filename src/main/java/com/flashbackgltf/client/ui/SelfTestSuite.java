@@ -250,19 +250,37 @@ public final class SelfTestSuite {
             require(c.distance(want) <= 1e-3, "center " + c + " != " + want);
             return (liveCamera != null ? "live camera, " : "synthetic camera, ") + "center " + c;
         }));
-        out.add(check("S10", "Shortcut routing QWERTY + AZERTY (Ctrl+Z, T / R / Alt+S)", () -> {
-            KeyContext ctx = KeyContext.of(new FrameInputSnapshot(true, false, false, true, false, false, false), false, 'G');
+        out.add(check("S10", "Shortcut routing QWERTY + AZERTY (Ctrl+Z, Alt + key tools, custom rebind, bare keys pass)", () -> {
+            FrameInputSnapshot sel = new FrameInputSnapshot(true, false, false, true, false, false, false);
+            KeyContext ctx = KeyContext.of(sel, false);
             require(EditorKeyRouter.classify(ctx, 90, "z", false, false, false, true, false) == EditorShortcut.UNDO, "QWERTY Ctrl+Z");
             require(EditorKeyRouter.classify(ctx, 87, "z", true, false, false, true, false) == EditorShortcut.UNDO, "AZERTY Ctrl+Z");
             require(EditorKeyRouter.classify(ctx, 87, "z", true, false, true, true, false) == EditorShortcut.REDO, "AZERTY Ctrl+Shift+Z");
-            require(EditorKeyRouter.classify(ctx, 84, "t", false, false, false, false, false) == EditorShortcut.GIZMO_TRANSLATE, "T");
-            require(EditorKeyRouter.classify(ctx, 82, "r", false, false, false, false, false) == EditorShortcut.GIZMO_ROTATE, "R");
+            require(EditorKeyRouter.classify(ctx, 84, "t", false, false, false, false, true) == EditorShortcut.GIZMO_TRANSLATE, "Alt+T");
+            require(EditorKeyRouter.classify(ctx, 82, "r", false, false, false, false, true) == EditorShortcut.GIZMO_ROTATE, "Alt+R");
             require(EditorKeyRouter.classify(ctx, 83, "s", true, false, false, false, true) == EditorShortcut.GIZMO_SCALE, "Alt+S");
-            KeyContext flying = KeyContext.of(ctx.snapshot(), true, 'G');
-            require(EditorKeyRouter.classify(flying, 84, "t", false, false, false, false, false) == null, "T while flying");
-            KeyContext typing = KeyContext.of(new FrameInputSnapshot(true, true, false, true, false, false, false), false, 'G');
-            require(EditorKeyRouter.classify(typing, 84, "t", false, false, false, false, false) == null, "T while typing");
-            return "8/8 routes";
+            require(EditorKeyRouter.classify(ctx, 87, "w", false, false, false, false, true) == EditorShortcut.TOGGLE_SPACE, "Alt+W");
+            require(EditorKeyRouter.classify(ctx, 80, "p", false, false, false, false, true) == EditorShortcut.TOGGLE_PIVOT, "Alt+P");
+            require(EditorKeyRouter.classify(ctx, 71, "g", false, false, false, false, true) == EditorShortcut.TOGGLE_INSPECTOR, "Alt+G");
+            int bare = 0;
+            for (int k : new int[] {84, 82, 83, 87, 80, 71}) {
+                for (boolean capture : new boolean[] {false, true}) {
+                    KeyContext c = KeyContext.of(new FrameInputSnapshot(true, false, false, true, capture, false, false), false);
+                    require(EditorKeyRouter.classify(c, k, null, false, false, false, false, false) == null, "bare " + (char) k);
+                    bare++;
+                }
+            }
+            require(EditorKeyRouter.classify(ctx, 84, "t", false, false, false, true, true) == null, "AltGr (Ctrl+Alt)+T");
+            com.flashbackgltf.core.persistence.GltfUserConfig custom = com.flashbackgltf.core.persistence.GltfUserConfig.DEFAULTS
+                    .withActionKey(com.flashbackgltf.core.persistence.GltfUserConfig.ActionSlot.TRANSLATE, "K").config();
+            KeyContext rebound = KeyContext.of(sel, false, custom);
+            require(EditorKeyRouter.classify(rebound, 75, "k", false, false, false, false, true) == EditorShortcut.GIZMO_TRANSLATE, "Alt+K");
+            require(EditorKeyRouter.classify(rebound, 84, "t", false, false, false, false, true) == null, "Alt+T after rebind");
+            KeyContext flying = KeyContext.of(sel, true);
+            require(EditorKeyRouter.classify(flying, 84, "t", false, false, false, false, true) == null, "Alt+T while flying");
+            KeyContext typing = KeyContext.of(new FrameInputSnapshot(true, true, false, true, false, false, false), false);
+            require(EditorKeyRouter.classify(typing, 84, "t", false, false, false, false, true) == null, "Alt+T while typing");
+            return (13 + bare) + " routes: Alt + key tools, custom Alt+K, " + bare + " bare keys pass through";
         }));
         out.add(check("S11", "Sidecar save + reload in an isolated sandbox", () -> {
             SidecarStore store = new SidecarStore(sandbox);
@@ -278,7 +296,7 @@ public final class SelfTestSuite {
             return store.replayPath(s.replayUuid).getFileName().toString();
         }));
         out.add(check("S12", "Flashback spectator movement never intercepted (ZQSD/WASD, sprint-fly)", () -> {
-            KeyContext ctx = KeyContext.of(new FrameInputSnapshot(true, false, false, true, false, false, false), false, 'G');
+            KeyContext ctx = KeyContext.of(new FrameInputSnapshot(true, false, false, true, false, false, false), false);
             // QWERTY W A S D and AZERTY Z Q S D (GLFW keys W=87 A=65 S=83 D=68), Space, LeftShift, LeftCtrl
             int[] keys = {87, 65, 83, 68, 32, 340, 341};
             String[][] names = {{"w", "a", "s", "d", null, null, null}, {"z", "q", "s", "d", null, null, null}};
@@ -290,9 +308,11 @@ public final class SelfTestSuite {
                     routes++;
                 }
             }
-            KeyContext overGizmo = KeyContext.of(new FrameInputSnapshot(true, false, false, true, true, false, false), false, 'G');
-            require(EditorKeyRouter.classify(overGizmo, 83, "s", true, false, false, false, false) == EditorShortcut.GIZMO_SCALE,
-                    "plain S over the gizmo = Scale");
+            KeyContext overGizmo = KeyContext.of(new FrameInputSnapshot(true, false, false, true, true, false, false), false);
+            require(EditorKeyRouter.classify(overGizmo, 83, "s", true, false, false, false, false) == null,
+                    "plain S over the gizmo still flies (bare keys are never glTF shortcuts)");
+            require(EditorKeyRouter.classify(overGizmo, 83, "s", true, false, false, false, true) == EditorShortcut.GIZMO_SCALE,
+                    "Alt+S over the gizmo = Scale");
             // AZERTY sprint-fly: hold Z (forward), then LeftCtrl, then Z repeats with Ctrl: never an undo
             EditorKeyRouter r = new EditorKeyRouter();
             r.onKeyEvent(ctx, 87, "z", EditorKeyRouter.PRESS, true, false, false, false);
@@ -316,7 +336,65 @@ public final class SelfTestSuite {
                 () -> batchExport(sandbox.resolve("m9_export"))));
         out.add(check("S15", "Per-scene Ctrl+Z (glTF + Flashback recency isolated per scene)",
                 () -> perSceneUndo(sandbox.resolve("m9_undo"))));
+        out.add(check("S16", "User settings: disk round trip, new-key interpolation, cast shadow, snap steps",
+                () -> userSettings(sandbox.resolve("m10_settings"))));
         return new Report(Collections.unmodifiableList(out));
+    }
+
+    // ------------------------------------------------------------------ M10 user settings
+
+    /**
+     * Custom {@link com.flashbackgltf.core.persistence.GltfUserConfig} written to / read back from the sandbox,
+     * applied through a real controller pair (never the player's global config).
+     */
+    static String userSettings(Path dir) throws Exception {
+        com.flashbackgltf.core.persistence.GltfUserConfig.Builder b =
+                com.flashbackgltf.core.persistence.GltfUserConfig.DEFAULTS.toBuilder();
+        b.defaultInterpolation = InterpolationMode.SMOOTH;
+        b.defaultCastShadow = false;
+        b.snapFineStep = 0.25;
+        b.defaultSnap = com.flashbackgltf.core.persistence.GltfUserConfig.DefaultSnap.FINE;
+        Path file = dir.resolve("config/flashback_gltf.json");
+        com.flashbackgltf.core.persistence.GltfConfigIo.save(file, b.build());
+        com.flashbackgltf.core.persistence.GltfUserConfig cfg = com.flashbackgltf.core.persistence.GltfConfigIo.load(file);
+        require(cfg.equals(b.build()), "disk round trip");
+        Path models = java.nio.file.Files.createDirectories(dir.resolve(ClientSceneController.MODELS_DIR));
+        java.nio.file.Files.write(models.resolve(SCENE_BOX), SelfTestAssets.offOriginBoxGlb());
+        SimulatedReplayEnvironment env = new SimulatedReplayEnvironment(dir, SCENE_UUID);
+        ClientSceneController scene = new ClientSceneController(env, AssetLifecycleListener.NONE);
+        scene.setClock(() -> 0L);
+        EditorUiController ui = new EditorUiController(() -> scene, () -> cfg);
+        scene.clientTick();
+        require(ui.scene() != null, "simulated replay opened");
+        try {
+            require(ui.snap() == EditorUiController.SnapMode.SIXTEENTH, "default snap FINE seeded");
+            String id = ui.addProp(SCENE_BOX, null, new Vector3d(1.1, 64.37, -2.6), "S16");
+            require(!scene.findProp(id).prop().castShadow, "new prop castShadow = false");
+            require(ui.setTransformKeyframe(id, 0, null), "new key");
+            require(scene.findProp(id).prop().transformKeyframes.get(0).interpolation() == InterpolationMode.SMOOTH,
+                    "new key uses SMOOTH");
+            // an existing key without a mode (old sidecar) stays LINEAR when re-keyed
+            ui.edit(id, p -> p.transformKeyframes.add(new com.flashbackgltf.core.timeline.TransformKeyframe(20,
+                    new Vector3d(p.position), new Quaternionf(p.rotation), new Vector3f(p.scale), null)));
+            require(ui.addKeyAtRow(new TimelineTrackModel.Row(TimelineTrackModel.RowKind.TRANSFORM, id, null), 20),
+                    "re-key existing null-mode key");
+            InterpolationMode kept = null;
+            for (var k : scene.findProp(id).prop().transformKeyframes) {
+                if (Math.abs(k.tick() - 20) < 1e-9) {
+                    kept = k.interpolation();
+                }
+            }
+            require(kept == InterpolationMode.LINEAR, "existing null-mode key stays LINEAR, got " + kept);
+            require(ui.snapPosition(id, 0, ui.snapFineStep()), "snap position");
+            Vector3d p = scene.findProp(id).prop().position;
+            for (double v : new double[] {p.x, p.y, p.z}) {
+                require(Math.abs(v / 0.25 - Math.rint(v / 0.25)) < 1e-9, "0.25 grid: " + p);
+            }
+            require(ui.gizmoSnapValues()[0] == 0.25f, "gizmo translate snap 0.25");
+            return "round trip OK; new key SMOOTH, legacy key LINEAR, castShadow off, snapped to " + p;
+        } finally {
+            scene.close();
+        }
     }
 
     // ------------------------------------------------------------------ M9 Flashback scenes

@@ -1,5 +1,8 @@
 package com.flashbackgltf.client.ui;
 
+import com.flashbackgltf.client.config.KeybindCapture;
+import com.flashbackgltf.core.persistence.GltfUserConfig;
+import com.flashbackgltf.core.persistence.GltfUserConfig.ActionSlot;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -21,12 +24,16 @@ import java.util.function.IntPredicate;
  * ({@code GImGui == NULL}), so classification reads only a {@link FrameInputSnapshot} captured during the
  * previous frame plus pure-Java state: never an ImGui call.
  *
+ * <p><b>Alt + key only (M10).</b> Every glTF tool / panel shortcut is {@code Alt + <bindable key>}
+ * (rebindable in {@code config/flashback_gltf.json}, {@link GltfUserConfig}): a bare letter or digit is never an
+ * editor key, so arbitrary player / Flashback single-key binds always keep working. An {@code Alt} chord is
+ * consumed only when it matches a bound, currently applicable action; anything else passes through. AltGr
+ * ({@code Ctrl + Alt} on Windows) never matches, so typing {@code @ # [ |} is untouched.
+ *
  * <p><b>Spectator movement always wins.</b> Flashback flies the replay camera with Minecraft's
  * {@code keyUp / keyDown / keyLeft / keyRight / keyJump / keyShift / keySprint} even when the mouse is not
- * grabbed. A key bound to one of those ({@code isMovementKey}) is never stolen in the open viewport:
- * plain S is Scale only while the gizmo / properties window / glTF timeline rows capture the mouse, and
- * Alt+T / Alt+R / Alt+S work everywhere. While a (non-modifier) movement key is held, no Ctrl or
- * single-letter shortcut fires at all, so AZERTY Z + LeftCtrl sprint-flies instead of undoing.
+ * grabbed. While a (non-modifier) movement key is held, no Ctrl shortcut fires at all, so AZERTY Z +
+ * LeftCtrl sprint-flies instead of undoing.
  *
  * <p><b>Letters</b> come from {@code glfwGetKeyName} (the layout's character) when it is a single
  * A-Z letter, else from the US-position GLFW key code; so Ctrl+Z means "the key labelled Z" on QWERTY,
@@ -42,7 +49,8 @@ public final class EditorKeyRouter {
 
     /** Editor shortcuts recognised from raw GLFW key events. */
     public enum EditorShortcut {
-        UNDO, REDO, COPY, PASTE, GIZMO_TRANSLATE, GIZMO_ROTATE, GIZMO_SCALE, TOGGLE_INSPECTOR
+        UNDO, REDO, COPY, PASTE, GIZMO_TRANSLATE, GIZMO_ROTATE, GIZMO_SCALE, TOGGLE_INSPECTOR, TOGGLE_SPACE,
+        TOGGLE_PIVOT
     }
 
     /** GLFW modifier bits. */
@@ -63,6 +71,19 @@ public final class EditorKeyRouter {
     public static final int MAX_QUEUE = 32;
     /** No frame handled yet. */
     public static final int NO_FRAME = Integer.MIN_VALUE;
+    /** {@code GLFW_KEY_0} / {@code GLFW_KEY_9} (top-row digits). */
+    public static final int KEY_0 = 48;
+    public static final int KEY_9 = 57;
+    /** {@code GLFW_KEY_ESCAPE} / {@code GLFW_KEY_BACKSPACE} / {@code GLFW_KEY_DELETE}. */
+    public static final int KEY_ESCAPE = 256;
+    public static final int KEY_BACKSPACE = 259;
+    public static final int KEY_DELETE = 261;
+    /** {@link #captureCode}: no capture result (ignored key, e.g. a lone modifier). */
+    public static final int CAPTURE_NONE = KeybindCapture.NONE;
+    /** {@link #captureCode}: Escape, cancel the capture without changing the binding. */
+    public static final int CAPTURE_CANCEL = KeybindCapture.CANCEL;
+    /** {@link #captureCode}: Backspace / Delete, unbind the action. */
+    public static final int CAPTURE_UNBIND = KeybindCapture.UNBIND;
 
     /**
      * Everything one classification needs.
@@ -70,16 +91,22 @@ public final class EditorKeyRouter {
      * @param snapshot       editor state captured during the last ImGui frame
      * @param movingCamera   Flashback flies the camera (mouse grabbed): every key stays Minecraft's
      * @param liveAnyPopup   {@code ReplayUI.hasAnyPopupOpen} (plain static field, read at GLFW time)
-     * @param hotkeyLetter   inspector toggle letter (Ctrl+Shift+letter)
+     * @param keys           immutable user config snapshot holding the {@code Alt + key} bindings
      */
-    public record KeyContext(FrameInputSnapshot snapshot, boolean movingCamera, boolean liveAnyPopup, char hotkeyLetter) {
+    public record KeyContext(FrameInputSnapshot snapshot, boolean movingCamera, boolean liveAnyPopup, GltfUserConfig keys) {
 
         public KeyContext {
             snapshot = snapshot == null ? FrameInputSnapshot.INACTIVE : snapshot;
+            keys = keys == null ? GltfUserConfig.DEFAULTS : keys;
         }
 
-        public static KeyContext of(FrameInputSnapshot snapshot, boolean movingCamera, char hotkeyLetter) {
-            return new KeyContext(snapshot, movingCamera, false, hotkeyLetter);
+        public static KeyContext of(FrameInputSnapshot snapshot, boolean movingCamera, GltfUserConfig keys) {
+            return new KeyContext(snapshot, movingCamera, false, keys);
+        }
+
+        /** Default bindings ({@code Alt+T / R / S / G / W / P}). */
+        public static KeyContext of(FrameInputSnapshot snapshot, boolean movingCamera) {
+            return new KeyContext(snapshot, movingCamera, false, GltfUserConfig.DEFAULTS);
         }
 
         boolean anyPopupOpen() {
@@ -104,6 +131,14 @@ public final class EditorKeyRouter {
         void gizmo(EditorUiController.GizmoOp op);
 
         void toggleInspector();
+
+        /** World / Local gizmo space toggle ({@code keyToggleSpace}). */
+        default void toggleSpace() {
+        }
+
+        /** Bounds Center / Model Origin pivot toggle ({@code keyTogglePivot}). */
+        default void togglePivot() {
+        }
     }
 
     private final ArrayDeque<KeyPress> queue = new ArrayDeque<>();
@@ -113,6 +148,8 @@ public final class EditorKeyRouter {
     /** Decision of the key event in flight (keyCallback head), reused by shouldPassToMinecraft. */
     private int inFlightKey = Integer.MIN_VALUE;
     private EditorShortcut inFlightDecision;
+    /** Last keybind capture result recorded at GLFW time ({@link #captureCode}), consumed once per frame. */
+    private int captured = CAPTURE_NONE;
 
     // ------------------------------------------------------------------ pure classification
 
@@ -146,17 +183,51 @@ public final class EditorKeyRouter {
         return letter != 0 && letter != glfwKey;
     }
 
-    private static EditorShortcut gizmoLetter(char letter) {
-        return switch (letter) {
-            case 'T' -> EditorShortcut.GIZMO_TRANSLATE;
-            case 'R' -> EditorShortcut.GIZMO_ROTATE;
-            case 'S' -> EditorShortcut.GIZMO_SCALE;
-            default -> null;
+    /**
+     * The bindable character of a key: its layout letter ({@link #layoutLetter}), else {@code '0'..'9'} for
+     * the top-row digit keys ({@code GLFW_KEY_0..GLFW_KEY_9}, whatever the layout prints on them), else 0.
+     */
+    public static char bindableChar(int glfwKey, String glfwKeyName) {
+        char letter = layoutLetter(glfwKey, glfwKeyName);
+        if (letter != 0) {
+            return letter;
+        }
+        return glfwKey >= KEY_0 && glfwKey <= KEY_9 ? (char) glfwKey : 0;
+    }
+
+    /**
+     * Keybind capture result of a key press: a bindable character, {@link #CAPTURE_CANCEL} (Escape),
+     * {@link #CAPTURE_UNBIND} (Backspace / Delete) or {@link #CAPTURE_NONE} (lone modifiers and every other key
+     * are ignored, so both {@code K} and {@code Alt+K} bind {@code K}).
+     */
+    public static int captureCode(int glfwKey, String glfwKeyName) {
+        if (isModifierKey(glfwKey)) {
+            return CAPTURE_NONE;
+        }
+        if (glfwKey == KEY_ESCAPE) {
+            return CAPTURE_CANCEL;
+        }
+        if (glfwKey == KEY_BACKSPACE || glfwKey == KEY_DELETE) {
+            return CAPTURE_UNBIND;
+        }
+        return bindableChar(glfwKey, glfwKeyName);
+    }
+
+    /** Shortcut of a bound action slot. */
+    public static EditorShortcut shortcutOf(ActionSlot slot) {
+        return switch (slot) {
+            case TRANSLATE -> EditorShortcut.GIZMO_TRANSLATE;
+            case ROTATE -> EditorShortcut.GIZMO_ROTATE;
+            case SCALE -> EditorShortcut.GIZMO_SCALE;
+            case TOGGLE_INSPECTOR -> EditorShortcut.TOGGLE_INSPECTOR;
+            case TOGGLE_SPACE -> EditorShortcut.TOGGLE_SPACE;
+            case TOGGLE_PIVOT -> EditorShortcut.TOGGLE_PIVOT;
         };
     }
 
     /**
      * The editor shortcut of a key press, or null when the key belongs to Flashback / Minecraft.
+     * Bare keys (no modifier) are never editor shortcuts; Alt chords only match configured bindings.
      *
      * @param isMovementKey  the key matches one of Minecraft's movement / jump / sneak / sprint bindings
      * @param heldMovement   another movement key is currently held (the player is flying)
@@ -167,53 +238,42 @@ public final class EditorKeyRouter {
             return null;
         }
         FrameInputSnapshot snap = ctx.snapshot();
-        if (!snap.editorActive() || snap.wantTextInput() || ctx.movingCamera()) {
+        if (!snap.editorActive() || snap.wantTextInput() || snap.keyCapture() || ctx.movingCamera()) {
             return null;
+        }
+        if (alt) {
+            if (ctrlOrCmd || shift || ctx.anyPopupOpen()) {
+                return null; // AltGr (Ctrl+Alt) characters, Alt+Shift layout switch, open popups
+            }
+            ActionSlot slot = ctx.keys().slotForKey(bindableChar(glfwKey, glfwKeyName));
+            if (slot == null) {
+                return null; // unmatched Alt chord: Flashback / Minecraft / OS keep it
+            }
+            if (slot != ActionSlot.TOGGLE_INSPECTOR && !snap.propSelected()) {
+                return null;
+            }
+            return shortcutOf(slot);
+        }
+        if (!ctrlOrCmd) {
+            return null; // bare keys (and Shift+key) are never glTF shortcuts
         }
         char letter = layoutLetter(glfwKey, glfwKeyName);
-        if (letter == 0) {
-            return null;
+        if (letter == 0 || heldMovement) {
+            return null; // AZERTY Z + LeftCtrl = sprint-fly forward, never an undo
         }
-        if (ctrlOrCmd && shift && !alt) {
-            if (heldMovement) {
-                return null; // sprint / sneak while flying, never a redo
-            }
-            if (letter == 'Z') {
-                return EditorShortcut.REDO;
-            }
-            if (letter == ctx.hotkeyLetter()) {
-                return EditorShortcut.TOGGLE_INSPECTOR;
-            }
-            return null;
+        if (shift) {
+            return letter == 'Z' ? EditorShortcut.REDO : null;
         }
         if (ctx.anyPopupOpen()) {
             return null;
         }
-        if (ctrlOrCmd && !shift && !alt) {
-            if (heldMovement) {
-                return null; // AZERTY Z + LeftCtrl = sprint-fly forward
-            }
-            return switch (letter) {
-                case 'Z' -> EditorShortcut.UNDO;
-                case 'Y' -> EditorShortcut.REDO;
-                case 'C' -> snap.hasSelectedKeys() ? EditorShortcut.COPY : null;
-                case 'V' -> snap.hasClipboardKeys() ? EditorShortcut.PASTE : null;
-                default -> null;
-            };
-        }
-        if (alt && !ctrlOrCmd && !shift) {
-            return snap.propSelected() ? gizmoLetter(letter) : null;
-        }
-        if (!ctrlOrCmd && !shift && !alt && snap.propSelected()) {
-            if (heldMovement) {
-                return null;
-            }
-            if (isMovementKey && !snap.gizmoOrPanelCapture()) {
-                return null; // ZQSD / WASD / Space always fly the Flashback camera in the open viewport
-            }
-            return gizmoLetter(letter);
-        }
-        return null;
+        return switch (letter) {
+            case 'Z' -> EditorShortcut.UNDO;
+            case 'Y' -> EditorShortcut.REDO;
+            case 'C' -> snap.hasSelectedKeys() ? EditorShortcut.COPY : null;
+            case 'V' -> snap.hasClipboardKeys() ? EditorShortcut.PASTE : null;
+            default -> null;
+        };
     }
 
     /** Gizmo operation of a gizmo shortcut, else null. */
@@ -229,13 +289,24 @@ public final class EditorKeyRouter {
         };
     }
 
-    /** Overlay text for a gizmo operation ("Gizmo: Rotate (R)"). */
-    public static String gizmoOverlay(EditorUiController.GizmoOp op) {
+    /** Action slot of a gizmo operation. */
+    public static ActionSlot slotOf(EditorUiController.GizmoOp op) {
         return switch (op) {
-            case TRANSLATE -> "Gizmo: Translate (T)";
-            case ROTATE -> "Gizmo: Rotate (R)";
-            case SCALE -> "Gizmo: Scale (Alt+S / S)";
+            case TRANSLATE -> ActionSlot.TRANSLATE;
+            case ROTATE -> ActionSlot.ROTATE;
+            case SCALE -> ActionSlot.SCALE;
         };
+    }
+
+    /** Overlay text for a gizmo operation with its live chord ("Gizmo: Rotate (Alt+R)" / "(Unbound)"). */
+    public static String gizmoOverlay(EditorUiController.GizmoOp op, GltfUserConfig cfg) {
+        GltfUserConfig c = cfg == null ? GltfUserConfig.DEFAULTS : cfg;
+        String name = switch (op) {
+            case TRANSLATE -> "Translate";
+            case ROTATE -> "Rotate";
+            case SCALE -> "Scale";
+        };
+        return "Gizmo: " + name + " (" + c.chord(slotOf(op)) + ")";
     }
 
     // ------------------------------------------------------------------ queue
@@ -259,6 +330,21 @@ public final class EditorKeyRouter {
         inFlightDecision = s;
         trackHeld(glfwKey, action, isMovementKey);
         return s;
+    }
+
+    /** Records a capture press (GLFW time, while the settings window waits for a key). */
+    public synchronized void recordCapture(int glfwKey, String glfwKeyName) {
+        int code = captureCode(glfwKey, glfwKeyName);
+        if (code != CAPTURE_NONE) {
+            captured = code;
+        }
+    }
+
+    /** The pending capture result (then cleared): a bindable char, {@link #CAPTURE_CANCEL} / {@link #CAPTURE_UNBIND}, or none. */
+    public synchronized int pollCapture() {
+        int c = captured;
+        captured = CAPTURE_NONE;
+        return c;
     }
 
     /** Convenience for a PRESS event ({@link #onKeyEvent} with {@link #PRESS}). */
@@ -305,6 +391,7 @@ public final class EditorKeyRouter {
     /** Forgets every held key (focus loss, replay switch / close). */
     public synchronized void clearHeld() {
         heldMovement.clear();
+        captured = CAPTURE_NONE;
         inFlightKey = Integer.MIN_VALUE;
         inFlightDecision = null;
     }
@@ -346,8 +433,9 @@ public final class EditorKeyRouter {
 
     /**
      * Runs every queued press for {@code frame} and empties the queue. Returns the executed shortcuts.
-     * Non-remapped undo / redo / copy / paste / inspector presses are skipped (Flashback's keybinds and
-     * ImGui see those keys themselves); at most one undo / redo runs per frame.
+     * {@code Alt + key} tool shortcuts always run from the queue (no other path sees them); non-remapped
+     * undo / redo / copy / paste presses are skipped (Flashback's keybinds and ImGui see those keys
+     * themselves); at most one undo / redo runs per frame.
      */
     public List<EditorShortcut> drain(int frame, Handler handler) {
         List<KeyPress> batch;
@@ -365,6 +453,26 @@ public final class EditorKeyRouter {
                 handler.gizmo(op);
                 done.add(k.shortcut());
                 continue;
+            }
+            switch (k.shortcut()) {
+                case TOGGLE_INSPECTOR -> {
+                    handler.toggleInspector();
+                    done.add(k.shortcut());
+                    continue;
+                }
+                case TOGGLE_SPACE -> {
+                    handler.toggleSpace();
+                    done.add(k.shortcut());
+                    continue;
+                }
+                case TOGGLE_PIVOT -> {
+                    handler.togglePivot();
+                    done.add(k.shortcut());
+                    continue;
+                }
+                default -> {
+                    // history / clipboard below
+                }
             }
             if (!k.remapped()) {
                 continue; // the native keybind / ImGui path owns this press
@@ -385,7 +493,6 @@ public final class EditorKeyRouter {
                 }
                 case COPY -> handler.copy();
                 case PASTE -> handler.paste();
-                case TOGGLE_INSPECTOR -> handler.toggleInspector();
                 default -> {
                     continue;
                 }

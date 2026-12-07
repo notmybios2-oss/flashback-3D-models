@@ -132,7 +132,9 @@ final class GizmoOverlay {
                 }
                 return;
             }
-            renderOutline(scene, id, draw, rect, cam);
+            if (ctl.showSelectionBox()) {
+                renderOutline(scene, id, draw, rect, cam);
+            }
             renderGizmo(id, draw, rect, cam, canInteract);
             // UX #11: make implicit keying visible right where the edit happens
             if (ctl.autoKeyActiveFor(id)) {
@@ -204,7 +206,7 @@ final class GizmoOverlay {
         if (ctl.snap() == EditorUiController.SnapMode.OFF) {
             ImGuizmo.manipulate(viewArr, projArr, op, mode, modelArr);
         } else {
-            float[] snap = GizmoMath.snapValues(ctl.gizmoOp(), ctl.snap().step);
+            float[] snap = ctl.gizmoSnapValues();
             ImGuizmo.manipulate(viewArr, projArr, op, mode, modelArr, delta, snap);
         }
         gizmoActiveThisFrame = true;

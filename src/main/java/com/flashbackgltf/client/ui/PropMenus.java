@@ -5,6 +5,8 @@ import com.flashbackgltf.client.scene.ClientSceneController.PropLocation;
 import com.flashbackgltf.core.asset.GltfAsset;
 import com.flashbackgltf.core.math.Bounds3d;
 import com.flashbackgltf.core.persistence.PropDefinition;
+import com.flashbackgltf.core.persistence.GltfUserConfig;
+import com.flashbackgltf.core.persistence.GltfUserConfig.ActionSlot;
 import com.flashbackgltf.core.persistence.PropScope;
 import com.flashbackgltf.core.persistence.SidecarStore;
 import com.flashbackgltf.core.timeline.InterpolationMode;
@@ -78,16 +80,17 @@ final class PropMenus {
     }
 
     void renderGizmoItems() {
-        gizmoItem("Translate", "T", EditorUiController.GizmoOp.TRANSLATE);
-        gizmoItem("Rotate", "R", EditorUiController.GizmoOp.ROTATE);
-        gizmoItem("Scale", "Alt+S / S", EditorUiController.GizmoOp.SCALE);
-        tooltip("Alt+S works anywhere. Plain S is Scale only while hovering the gizmo, the 3D Object Properties"
-                + " window or the glTF timeline rows: in the open viewport S (and Z/Q/S/D, W/A/S/D, Space, Shift, Ctrl)"
-                + " always flies the Flashback camera.");
-        if (ImGui.menuItem(ctl.worldMode() ? "Space: World" : "Space: Local", "", false, true)) {
+        GltfUserConfig cfg = ctl.config();
+        gizmoItem("Translate", cfg.chord(ActionSlot.TRANSLATE), EditorUiController.GizmoOp.TRANSLATE);
+        gizmoItem("Rotate", cfg.chord(ActionSlot.ROTATE), EditorUiController.GizmoOp.ROTATE);
+        gizmoItem("Scale", cfg.chord(ActionSlot.SCALE), EditorUiController.GizmoOp.SCALE);
+        tooltip("glTF tool shortcuts always use Alt (rebind them in glTF > Settings...): plain keys such as"
+                + " Z/Q/S/D, W/A/S/D, Space, Shift or Ctrl always stay Flashback's / Minecraft's.");
+        if (ImGui.menuItem(ctl.worldMode() ? "Space: World" : "Space: Local", cfg.chord(ActionSlot.TOGGLE_SPACE), false,
+                true)) {
             ctl.setWorldMode(!ctl.worldMode());
         }
-        if (ImGui.menuItem("Pivot: " + ctl.pivotMode().label, "", false, true)) {
+        if (ImGui.menuItem("Pivot: " + ctl.pivotMode().label, cfg.chord(ActionSlot.TOGGLE_PIVOT), false, true)) {
             ctl.setPivotMode(ctl.pivotMode() == EditorUiController.PivotMode.BOUNDS_CENTER
                     ? EditorUiController.PivotMode.MODEL_ORIGIN : EditorUiController.PivotMode.BOUNDS_CENTER);
         }
@@ -179,8 +182,12 @@ final class PropMenus {
             if (ImGui.menuItem("Drop to Ground")) {
                 dropToGround(id, tick);
             }
-            if (ImGui.menuItem("Snap Position (1/16)")) {
-                ctl.snapPosition(id, tick, GizmoMath.SNAP_SIXTEENTH);
+            if (ImGui.menuItem("Snap Position (" + GizmoMath.formatStep(ctl.snapFineStep()) + ")")) {
+                ctl.snapPosition(id, tick, ctl.snapFineStep());
+            }
+            if (ImGui.menuItem("Snap Position (" + GizmoMath.formatStep(ctl.snapTranslateStep(EditorUiController.SnapMode.BLOCK))
+                    + ")")) {
+                ctl.snapPosition(id, tick, ctl.snapTranslateStep(EditorUiController.SnapMode.BLOCK));
             }
             if (ImGui.menuItem("Reset Rotation")) {
                 ctl.resetRotation(id, tick);
