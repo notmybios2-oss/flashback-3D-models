@@ -209,8 +209,16 @@ All of them respect **Auto-Key** and are one undo step.
 
 | Key / setting | Effect |
 |---------------|--------|
-| `T` / `R` / `Alt+S` (object selected, camera not grabbed) | Translate, Rotate or Scale gizmo from anywhere (layout-aware across QWERTY & AZERTY; disabled while flying the camera) |
-| `S` (Scale) | Only while the mouse is over the gizmo, the **3D Object Properties** window or the glTF timeline rows. In the open viewport `S` is Flashback's fly-backwards key and always moves the camera. |
+| `Alt+T` / `Alt+R` / `Alt+S` (object selected, camera not grabbed) | Translate, Rotate or Scale gizmo from anywhere (layout-aware across QWERTY & AZERTY; disabled while flying the camera) |
+| `Alt+G` | Toggle the 3D Inspector panel (works even with no selected prop) |
+| `Alt+W` | Toggle World / Local gizmo space |
+| `Alt+P` | Toggle Bounds Center / Model Origin pivot |
+| `Ctrl/Cmd+Z`, `Ctrl+Y` / `Ctrl/Cmd+Shift+Z` | Undo / Redo |
+| `Ctrl/Cmd+C` / `Ctrl/Cmd+V`, `Delete` / `Backspace` | Copy / paste / delete selected keyframes |
+
+There are **no bare tool keys**: all tool and panel shortcuts require `Alt`, so `T`, `R`, `S`, `W`, `P`, `G` never
+collide with movement or Flashback binds. Each `Alt+<key>` is rebindable (see [Settings](#global-settings)); `Esc`
+cancels a drag or a keybind capture.
 | **Pivot: Bounds Center / Model Origin** | **Bounds Center** (default) centers the gizmo inside the yellow bounding box so off-origin CAD / Sketchfab models rotate and scale in place; **Model Origin** uses raw `(0, 0, 0)` for custom door/hinge pivots. |
 | Local / World | Axis orientation. Scale always uses local axes. |
 | Snap: Off / 1/16 block / 1 block | Translation step. When snapping is on, rotation snaps to **15 degrees** and scale to 1/16. |
@@ -219,7 +227,7 @@ All of them respect **Auto-Key** and are one undo step.
 > **Spectator movement is never blocked.** Flashback flies the replay camera with Minecraft's movement keys even when
 > the mouse is not grabbed: `W A S D` (QWERTY) / `Z Q S D` (AZERTY), `Space` (up), `Shift` (down) and `Ctrl` (sprint).
 > The add-on never steals those keys in the open viewport, and while any movement key is held it ignores `Ctrl` and
-> single-letter shortcuts, so holding `Z` + `Ctrl` on AZERTY sprint-flies forward instead of undoing. Release the
+> `Ctrl`/`Alt` shortcuts, so holding `Z` + `Ctrl` on AZERTY sprint-flies forward instead of undoing. Release the
 > movement keys, then press `Ctrl+Z` to undo.
 
 > **Automated Self-Test**: Use **glTF > Run Automated Self-Test** on the top menu bar at any time to run an isolated in-game verification suite (writing `gltf_selftest_report.json` inside Flashback's data folder without touching your open replay).
@@ -231,14 +239,32 @@ moves it. A drag that has already started continues even if the mouse leaves the
 Transform fields) creates or updates the key at the playhead, so the edit stays visible. Objects
 without keys simply move their base transform.
 
+## Global settings
+
+Global user settings are stored in `<gameDir>/config/flashback_gltf.json` and can be edited three ways:
+
+1. **In the replay**: **glTF > Settings...** (ImGui window, live edits).
+2. **ModMenu** (optional, `>=18.0.0-beta.1`): the config button opens a pure-vanilla `GltfSettingsScreen`; it uses no
+   ImGui, so it is safe from the Title Screen, and the mod works unchanged without ModMenu.
+3. **Direct JSON editing** of `config/flashback_gltf.json` (21 fields):
+   - *Keybinds*: the `Alt+` tool and panel keys (`A-Z`, `0-9` or `""` for unbound).
+   - *Workflow Defaults*: `defaultInterpolation`, `defaultAddScope`, `defaultPivot`, `defaultWorldSpace`,
+     `defaultAutoKey`, `defaultCastShadow`.
+   - *Snapping & Placement*: `defaultSnap`, `snapFineStep`, `snapBlockStep`, `snapRotateDegrees`, `snapScaleStep`,
+     `frontPlaceDistance`.
+   - *Assets & Viewport*: `hotReloadEnabled`, `hotReloadIntervalTicks`, `showSelectionBox`.
+
+`defaultInterpolation` applies **only to newly inserted keyframes**. Legacy or unspecified keys stay `LINEAR`
+(`GltfJson`, `TrackEvaluator`), so existing sidecars render identically on every machine.
+
 ## 6. 3D Object Properties window
 
 Open it with the tune icon on a row, by double-clicking the object, or from **glTF > 3D Object
-Properties** (`Ctrl+Shift+G`). The `-Dflashback_gltf.inspectorKey=<letter>` JVM option changes the
-letter. The window contains:
+Properties** (`Alt+G` by default, rebindable in Settings; the old `Ctrl+Shift+G` and
+`-Dflashback_gltf.inspectorKey` option were removed). The window contains:
 
 - **Object** selector, **Name**, the model path and scope badge (plus any load error)
-- **Gizmo**: `T` / `R` / `S`, Local / World, Snap
+- **Gizmo**: Translate / Rotate / Scale (`Alt+T` / `Alt+R` / `Alt+S`), Local / World, Snap
 - **Transform @ tick N**: position (edited relative to a whole-block anchor so values stay exact
   far from 0,0), rotation in XYZ degrees, scale and uniform scale, plus **Snap position to 1/16**
   and **Reset rotation/scale**

@@ -136,7 +136,7 @@ All optional (`require = 0`), `try/catch` wrapped, verified by `MixinBytecodeTar
 - `EditorStateAccessor` (`@Accessor("scenes")`) + `getSceneIndex()`: **lock-free** access to Flashback's scenes. **Hard rule:**
   NEVER call the non-reentrant `StampedLock` methods `acquireRead` / `acquireWrite` / `getScenes` / `getCurrentScene`
   (deadlock risk); enforced by the static bytecode scan N11.
-- `MixinCustomImGuiImplGlfw`: intercepts `shouldPassToMinecraft` and `keyCallback` so editor shortcuts (`T`/`R`/`Alt+S`,
+- `MixinCustomImGuiImplGlfw`: intercepts `shouldPassToMinecraft` and `keyCallback` so editor shortcuts (`Alt+T`/`R`/`S`/`G`/`W`/`P`,
   `Ctrl+Z`/`Y`/`Shift+Z`, `Ctrl+C`/`V`) work across QWERTY and AZERTY layouts without triggering Minecraft chat or Iris
   shader reload. **Hard rule:** both hooks run inside `GLFW.glfwPollEvents()`, outside `drawOverlayInternal()`, where
   `GImGui == NULL`; any `ImGui.*` / `ImGuizmo.*` call there is a native assertion that kills the game. They read only
@@ -148,14 +148,27 @@ All optional (`require = 0`), `try/catch` wrapped, verified by `MixinBytecodeTar
   `FlashbackNonInterferenceTest` (N01) walks the bytecode reachable from these entry points (0 `imgui/*` refs) and
   replays ~12k key events under a real null ImGui context with a throwing `ImAssertCallback`.
 
+### Settings and ModMenu (M10)
+- `GltfUserConfig` (core, `<gameDir>/config/flashback_gltf.json`, 21 fields: Keybinds, Workflow Defaults, Snapping &
+  Placement, Assets & Viewport). Edited via the ImGui `glTF > Settings...` window, the vanilla `GltfSettingsScreen`, or JSON.
+- All tool/panel hotkeys are `Alt + <bindable key>` (`A-Z`, `0-9`, or `""` unbound); no bare tool keys, and
+  `Ctrl+Shift+G` / `-Dflashback_gltf.inspectorKey` are removed.
+- `FlashbackGltfModMenuApi` is an isolated entrypoint (`suggests: modmenu` in `fabric.mod.json`, `compileOnly`
+  `maven.modrinth:modmenu:p7gjPPpV`, optional `-Pprism_mods_dir` `modmenu_jar` override). `GltfSettingsScreen` and the
+  entrypoint contain zero `imgui.*` references (`GImGui == NULL` on the Title Screen) and nothing breaks without ModMenu;
+  `N13` scans their bytecode.
+- Determinism: `defaultInterpolation` only affects newly inserted keyframes; `GltfJson` / `TrackEvaluator` keep `LINEAR`
+  for legacy keys.
+- Mod icon: 256x256 `assets/flashback_gltf/icon.png` (`fabric.mod.json` `"icon"`).
+
 ### Test contracts (`build/reports/feature-pass-matrix.txt`)
-- **Contract 1, add-on features (F01..F30)**: `FeaturePassMatrixTest` (scenes, scopes, presets, trash, per-scene undo, batch export).
+- **Contract 1, add-on features (F01..F35)**: `FeaturePassMatrixTest` (scenes, scopes, presets, trash, per-scene undo, batch export).
   `SimulatedReplayEnvironment` simulates Flashback scenes / queued exports headless.
-- **Contract 2, Flashback non-interference (N01..N12)**: `FlashbackNonInterferenceTest`: null-context GLFW torture,
+- **Contract 2, Flashback non-interference (N01..N13)**: `FlashbackNonInterferenceTest`: null-context GLFW torture,
   WASD / ZQSD / Space / Shift / Ctrl pass-through, AZERTY sprint-fly vs `Ctrl+Z`, gizmo-key coexistence, playback keys,
-  viewport clicks, native undo / redo, `editor_states/` purity, export / F1 / outside-replay, in-game self-test, N11 (no non-reentrant lock calls), N12.
-- In-game self-test suite S01..S15 (`SelfTestSuite`).
-- Totals: 340 JUnit tests; matrix 42/42 (30 + 12); self-test 15/15.
+  viewport clicks, native undo / redo, `editor_states/` purity, export / F1 / outside-replay, in-game self-test, N11 (no non-reentrant lock calls), N12, N13 (bytecode isolation of `GltfSettingsScreen` / `FlashbackGltfModMenuApi`).
+- In-game self-test suite S01..S16 (`SelfTestSuite`).
+- Totals: 354 JUnit tests; matrix 48/48 (35 + 13); self-test 16/16.
 
 ## 4. Sidecar JSON reference (replay state `schemaVersion: 2`, presets `schemaVersion: 1`)
 

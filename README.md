@@ -51,8 +51,8 @@ Minecraft Flashback replays, timeline keyframes, ImGuizmo gizmos, skeletal / rig
    (**This Scene**, **All Scenes (This Replay)** or **World Preset**) and a placement (**Click in Viewport** or **At Camera Front**).
 3. Click the object in the viewport to select it; **right-click** it for the full context menu (Auto-Key, Camera tools,
    Drop to Ground, Copy / Paste Transform, clip picker, keyframes).
-4. Use the gizmo: `T` translate, `R` rotate, `Alt+S` scale (plain `S` also scales while the mouse is over the gizmo
-   or the **3D Object Properties** window; in the open viewport `S` keeps flying the camera backwards).
+4. Use the gizmo: `Alt+T` translate, `Alt+R` rotate, `Alt+S` scale. Bare tool keys are never used, so Flashback's
+   spectator movement and your own binds never collide.
 5. Press **+** on its timeline row to add a keyframe at the playhead; expand the row to key `Transform`, `Visibility`
    or bones.
 6. Export as usual: props render from the exact export tick.
@@ -61,14 +61,28 @@ Minecraft Flashback replays, timeline keyframes, ImGuizmo gizmos, skeletal / rig
 |----------|--------|
 | `Ctrl+Z` | Undo |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
-| `T` / `R` / `Alt+S` | Translate / Rotate / Scale gizmo (object selected) |
-| `S` | Scale only over the gizmo / Properties window / glTF timeline rows; otherwise Flashback's fly-backwards |
+| `Alt+T` / `Alt+R` / `Alt+S` | Translate / Rotate / Scale gizmo (object selected) |
+| `Alt+G` | Toggle the 3D Inspector panel (works without a selected prop) |
+| `Alt+W` | Toggle World / Local gizmo space |
+| `Alt+P` | Toggle Bounds Center / Model Origin pivot |
 | `Ctrl+C` / `Ctrl+V` | Copy / paste selected glTF keyframes on the timeline |
 | `Up` / `Down` | Next / previous keyframe |
-| `Esc` | Cancel the current drag |
+| `Delete` / `Backspace` | Delete selected keyframes |
+| `Esc` | Cancel the current drag or keybind capture |
+
+Every `Alt+<key>` binding is rebindable (layout-aware `A-Z` or `0-9`, or empty to unbind) in **glTF > Settings...**,
+in the optional ModMenu config screen, or in `config/flashback_gltf.json`.
+
+## Settings
+
+Global user settings live in `<gameDir>/config/flashback_gltf.json` (21 fields: Keybinds, Workflow Defaults, Snapping &
+Placement, Assets & Viewport). Edit them in three ways: the in-replay window **glTF > Settings...** (live), the config
+button of the optional [ModMenu](https://modrinth.com/mod/modmenu) (`>=18.0.0-beta.1`, a pure-vanilla screen that also
+opens from the Title Screen), or the JSON file directly. `defaultInterpolation` only applies to newly inserted
+keyframes; existing sidecars keep `LINEAR` for unspecified keys so they render identically everywhere.
 
 Flashback's spectator movement always wins: `W A S D` / `Z Q S D`, `Space`, `Shift` and `Ctrl` (sprint) are never
-taken by the add-on in the open viewport, and while any movement key is held no `Ctrl` or single-letter shortcut
+taken by the add-on in the open viewport, and while any movement key is held no `Ctrl` or `Alt` shortcut
 fires (so AZERTY `Z` + `Ctrl` sprint-flies instead of undoing).
 
 ## Building from source
@@ -78,13 +92,14 @@ fires (so AZERTY `Z` + `Ctrl` sprint-flies instead of undoing).
 ```
 
 Requires JDK 25. Everything else (Gradle 9.2.1 via the wrapper, Minecraft, Fabric, Flashback and Iris from Modrinth
-Maven) resolves automatically. To compile against local jars instead, add `-Pprism_mods_dir=<instance>/.minecraft/mods`.
+Maven) resolves automatically. To compile against local jars instead (Flashback, Iris, ModMenu), add `-Pprism_mods_dir=<instance>/.minecraft/mods`;
+ModMenu falls back to `maven.modrinth:modmenu:p7gjPPpV` when no local jar is found.
 
 ## Automated verification
 
-- 340 JUnit tests
-- 42/42 dual-contract matrix: 30 feature checks (F01..F30) + 12 non-interference checks (N01..N12)
-- 15/15 in-game self-test (`glTF > Run Automated Self-Test`)
+- 354 JUnit tests
+- 48/48 dual-contract matrix: 35 feature checks (F01..F35) + 13 non-interference checks (N01..N13)
+- 16/16 in-game self-test (S01..S16) (`glTF > Run Automated Self-Test`)
 
 ## Documentation
 
